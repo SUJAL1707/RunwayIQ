@@ -16,8 +16,8 @@ lands the raw JSON, loads it into DuckDB, and transforms it with dbt into marts 
 - Week-over-week trends
 - Data coverage per airport per day (how complete the data is)
 
-**Airports tracked:** Delhi (VIDP), Mumbai (VABB), Bengaluru (VOBL), Chennai (VOMM), Kolkata (VECC).
-Ahmedabad (VAAH) and Kochi (VOCI) are candidates, pending a coverage check.
+**Airports tracked:** Delhi (VIDP), Mumbai (VABB), Bengaluru (VOBL), Chennai (VOMM), Kolkata (VECC),
+Ahmedabad (VAAH), Kochi (VOCI).
 
 ## Stack
 
@@ -52,7 +52,9 @@ Findings:
 
 - **Pune (VAPO) and Hyderabad (VOHS) are effectively not covered.** OpenSky returned about
   5 flights/day for Pune and none for Hyderabad. Pune and Hyderabad also never appeared as the
-  origin of flights arriving in Delhi. Both airports were dropped from the pipeline.
+  origin of flights arriving in Delhi. Both airports were dropped from the pipeline and
+  replaced by Ahmedabad (VAAH, ~256 flights/day) and Kochi (VOCI, ~191 flights/day), which a
+  follow-up check showed are well covered.
 - **Mumbai (VABB) is only partially covered.** OpenSky returned about 620 flights/day, which is
   roughly 65% of Mumbai's typical traffic (by approximate public estimates). Mumbai is kept,
   but its absolute numbers undercount and are best used for trends, not totals.
@@ -66,9 +68,31 @@ Findings:
 ## API credit budget
 
 OpenSky gives registered users 4,000 API credits per day; each airport-day request on the
-flights endpoints costs 30 credits. The daily run (5–7 airports × arrivals + departures) uses
-roughly 300–420 credits. Backfills are throttled and read the `X-Rate-Limit-Remaining` header
+flights endpoints costs 30 credits. The daily run (7 airports × arrivals + departures = 14 calls)
+uses 420 credits. Backfills are throttled and read the `X-Rate-Limit-Remaining` header
 after every call, stopping before the daily limit is reached.
+
+## Extract & load
+
+```bash
+# 1. Extract: one raw JSON file per (UTC day, airport, direction)
+python -m extract.extract_flights --date 2026-12-20
+python -m extract.extract_flights --start 2026-12-01 --end 2026-12-20   # backfill
+
+# 2. Load raw JSON into DuckDB (raw.opensky_flights, raw.opensky_requests)
+python -m extract.load_raw --date 2026-12-20      # or --start/--end, or --all
+
+# 3. Load the OurAirports reference table (raw.ourairports_airports)
+python -m extract.load_airports                    # --refresh to re-download
+```
+
+- **Idempotent:** raw files are overwritten atomically; the loader deletes and re-inserts each
+  (day, airport, direction) slice in one transaction. Re-running a day never duplicates rows.
+- **Credit-aware:** the extractor prints the planned credit cost up front, logs remaining credits
+  after every call, and stops before dropping below a safety buffer (exit code 2). Existing files
+  are skipped, so re-running an interrupted backfill the next day resumes where it stopped.
+- **Raw contains each flight up to twice:** a Delhi→Mumbai flight appears in Delhi's departures
+  *and* Mumbai's arrivals. Raw keeps both on purpose; dbt staging deduplicates.
 
 ## Setup
 
