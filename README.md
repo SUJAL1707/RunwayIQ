@@ -1,0 +1,82 @@
+# RunwayIQ
+
+A batch ELT pipeline for flight traffic at major Indian airports, built entirely on free tools.
+
+> 🚧 Work in progress. Architecture diagram, setup steps and screenshots are coming in later phases.
+
+## What it does
+
+Pulls daily arrivals and departures from the [OpenSky Network](https://opensky-network.org) API,
+lands the raw JSON, loads it into DuckDB, and transforms it with dbt into marts that answer:
+
+- Daily arrivals / departures per airport
+- Busiest routes between Indian airports
+- Busiest hours of the day
+- Airline share (by callsign prefix)
+- Week-over-week trends
+- Data coverage per airport per day (how complete the data is)
+
+**Airports tracked:** Delhi (VIDP), Mumbai (VABB), Bengaluru (VOBL), Chennai (VOMM), Kolkata (VECC).
+Ahmedabad (VAAH) and Kochi (VOCI) are candidates, pending a coverage check.
+
+## Stack
+
+| Layer | Tool |
+|---|---|
+| Source | OpenSky Network REST API (OAuth2 client credentials) |
+| Reference data | OurAirports airports CSV |
+| Storage | DuckDB |
+| Transform | dbt-core + dbt-duckdb |
+| Orchestration | Apache Airflow (local, `airflow standalone`) |
+| Dashboard | Streamlit |
+
+## Project structure
+
+```
+extract/       Python extraction + loading (OpenSky -> raw JSON -> DuckDB)
+dbt_project/   dbt models: staging -> intermediate -> marts, tests, docs
+dags/          Airflow DAG
+dashboard/     Streamlit app
+tests/         pytest unit tests
+scripts/       One-off utilities (e.g. the Phase 0 data-coverage check)
+data/          Local raw JSON + DuckDB file (gitignored)
+```
+
+## Data coverage & limitations
+
+OpenSky is a crowd-sourced network: volunteers run ADS-B receivers that pick up signals
+broadcast by aircraft. A flight is only assigned to an airport if a receiver hears the aircraft
+near that airport, so coverage depends on where receivers happen to be. Before building
+anything, a data check (`scripts/phase0_data_check.py`) was run over 3 days (18–20 Dec 2026).
+Findings:
+
+- **Pune (VAPO) and Hyderabad (VOHS) are effectively not covered.** OpenSky returned about
+  5 flights/day for Pune and none for Hyderabad. Pune and Hyderabad also never appeared as the
+  origin of flights arriving in Delhi. Both airports were dropped from the pipeline.
+- **Mumbai (VABB) is only partially covered.** OpenSky returned about 620 flights/day, which is
+  roughly 65% of Mumbai's typical traffic (by approximate public estimates). Mumbai is kept,
+  but its absolute numbers undercount and are best used for trends, not totals.
+- **Busiest-routes analysis only uses flights where both ends are known.** Across all records,
+  about 70% of flights have both an estimated origin and destination airport. The rest have
+  one end unknown (usually because the other airport has poor receiver coverage), so route
+  rankings are based on that ~70% subset.
+- Coverage is tracked inside the pipeline itself: a data-quality model reports the share of
+  flights with an unknown origin/destination per airport per day, and the dashboard shows it.
+
+## API credit budget
+
+OpenSky gives registered users 4,000 API credits per day; each airport-day request on the
+flights endpoints costs 30 credits. The daily run (5–7 airports × arrivals + departures) uses
+roughly 300–420 credits. Backfills are throttled and read the `X-Rate-Limit-Remaining` header
+after every call, stopping before the daily limit is reached.
+
+## Setup
+
+> Full instructions coming in a later phase.
+
+```bash
+python3.12 -m venv .venv
+source .venv/bin/activate
+pip install -r requirements.txt
+cp .env.example .env   # then add your OpenSky client id/secret
+```
