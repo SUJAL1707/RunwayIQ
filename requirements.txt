@@ -1,0 +1,22 @@
+# Core runtime + dev dependencies for RunwayIQ (Python 3.12).
+# Ranges (not exact pins) on purpose: Airflow is installed later with its own
+# official constraints file, which may need to move shared libraries
+# (requests, pandas, ...) within these ranges.
+
+# Extract
+requests>=2.32,<3
+python-dotenv>=1.0,<2
+
+# Storage + transform
+duckdb>=2.0,<3
+dbt-core>=1.12,<1.13
+dbt-duckdb>=1.12,<1.13
+
+# Dashboard
+pandas>=3.0,<4
+streamlit>=1.60,<2
+plotly>=7.0,<8
+
+# Dev
+pytest>=9.0,<10
+ruff>=0.17
