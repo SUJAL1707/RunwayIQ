@@ -1,0 +1,54 @@
+version: 2
+
+sources:
+  - name: opensky
+    description: Raw OpenSky Network flight data, loaded by extract/load_raw.py.
+    schema: raw
+    loaded_at_field: loaded_at
+    freshness:
+      warn_after: {count: 2, period: day}
+      error_after: {count: 4, period: day}
+    tables:
+      - name: opensky_flights
+        description: >
+          One row per flight record returned by /flights/arrival or /flights/departure.
+          A flight between two tracked airports appears twice (once per endpoint).
+        columns:
+          - name: flight_date
+            data_tests: [not_null]
+          - name: queried_airport
+            data_tests: [not_null]
+          - name: direction
+            data_tests:
+              - accepted_values:
+                  arguments:
+                    values: ["arrival", "departure"]
+          - name: icao24
+            data_tests: [not_null]
+          - name: first_seen
+            description: >
+              Null for a handful of arrivals that were only heard on approach. Kept (they are
+              real movements); warning only.
+            data_tests:
+              - not_null:
+                  config:
+                    severity: warn
+          - name: last_seen
+            data_tests: [not_null]
+      - name: opensky_requests
+        description: One row per API call (UTC day x airport x direction), including empty ones.
+        columns:
+          - name: http_status
+            data_tests:
+              - accepted_values:
+                  arguments:
+                    values: [200, 404]
+                    quote: false
+
+  - name: ourairports
+    description: OurAirports global airport reference data (public domain).
+    schema: raw
+    tables:
+      - name: ourairports_airports
+        freshness: null
+        loaded_at_field: loaded_at

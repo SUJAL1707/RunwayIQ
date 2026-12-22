@@ -1,0 +1,54 @@
+version: 2
+
+models:
+  - name: stg_opensky__flights
+    description: >
+      Cleaned OpenSky flight observations. Timestamps are UTC. Grain is one row per
+      (flight, queried airport, direction) – deduplication happens in intermediate.
+    columns:
+      - name: flight_id
+        description: md5 of icao24 + first_seen; identifies one physical flight.
+        data_tests: [not_null]
+      - name: direction
+        data_tests:
+          - accepted_values:
+              arguments:
+                values: ["arrival", "departure"]
+      - name: airline_prefix
+        description: ICAO airline designator from the callsign; null for non-airline callsigns.
+    data_tests:
+      - dbt_utils.unique_combination_of_columns:
+          arguments:
+            combination_of_columns: [flight_id, queried_airport, direction]
+
+  - name: stg_opensky__requests
+    description: One row per API call (UTC day x tracked airport x direction).
+    data_tests:
+      - dbt_utils.unique_combination_of_columns:
+          arguments:
+            combination_of_columns: [flight_date, airport_icao, direction]
+
+  - name: stg_ourairports__airports
+    columns:
+      - name: airport_icao
+        data_tests: [unique, not_null]
+
+unit_tests:
+  - name: test_airline_prefix_parsing
+    description: Airline prefix comes only from callsigns shaped like 3 letters + digit.
+    model: stg_opensky__flights
+    given:
+      - input: source('opensky', 'opensky_flights')
+        rows:
+          - {icao24: "800ABC", first_seen: 1, callsign: "IGO123  "}
+          - {icao24: "800ABD", first_seen: 1, callsign: "aic9 "}
+          - {icao24: "800ABE", first_seen: 1, callsign: "VTABC"}
+          - {icao24: "800ABF", first_seen: 1, callsign: "   "}
+          - {icao24: "800ABG", first_seen: 1, callsign: null}
+    expect:
+      rows:
+        - {icao24: "800abc", callsign: "IGO123", airline_prefix: "IGO"}
+        - {icao24: "800abd", callsign: "AIC9", airline_prefix: "AIC"}
+        - {icao24: "800abe", callsign: "VTABC", airline_prefix: null}
+        - {icao24: "800abf", callsign: null, airline_prefix: null}
+        - {icao24: "800abg", callsign: null, airline_prefix: null}
