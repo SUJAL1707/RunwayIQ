@@ -1,0 +1,9 @@
+# Lives inside the project (dbt looks in the current directory first), so no
+# ~/.dbt setup is needed. Run dbt from the dbt_project/ folder.
+runwayiq:
+  target: dev
+  outputs:
+    dev:
+      type: duckdb
+      path: "{{ env_var('RUNWAYIQ_DUCKDB_PATH', '../data/runwayiq.duckdb') }}"
+      threads: 4
