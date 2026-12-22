@@ -1,0 +1,23 @@
+version: 2
+
+models:
+  - name: int_flights__deduped
+    description: One row per physical flight, deduplicated across arrival/departure endpoints.
+    columns:
+      - name: flight_id
+        data_tests: [unique, not_null]
+
+  - name: int_airport_movements
+    description: One row per arrival or departure at a tracked airport.
+    columns:
+      - name: movement_type
+        data_tests:
+          - accepted_values:
+              arguments:
+                values: ["arrival", "departure"]
+      - name: movement_utc
+        data_tests: [not_null]
+    data_tests:
+      - dbt_utils.unique_combination_of_columns:
+          arguments:
+            combination_of_columns: [flight_id, airport_icao, movement_type]
