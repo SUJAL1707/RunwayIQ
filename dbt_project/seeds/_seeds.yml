@@ -1,0 +1,11 @@
+version: 2
+
+seeds:
+  - name: airline_prefixes
+    description: >
+      Hand-maintained lookup of ICAO airline designators (callsign prefixes) to airline
+      names. Small and curated – a good fit for a dbt seed. Unknown prefixes fall back
+      to the raw prefix in the marts.
+    columns:
+      - name: airline_prefix
+        data_tests: [unique, not_null]
