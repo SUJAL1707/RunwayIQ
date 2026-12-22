@@ -1,0 +1,128 @@
+version: 2
+
+models:
+  - name: dim_airports
+    description: All OurAirports airports, flagged as Indian and/or tracked by RunwayIQ.
+    columns:
+      - name: airport_icao
+        data_tests: [unique, not_null]
+
+  - name: fct_flights
+    description: One row per unique flight seen at a tracked airport.
+    columns:
+      - name: flight_id
+        data_tests: [unique, not_null]
+      - name: observed_minutes
+        description: Minutes between first and last ADS-B sighting (not exact block time).
+        data_tests:
+          - dbt_utils.accepted_range:
+              arguments:
+                min_value: 0
+
+  - name: fct_airport_movements
+    description: One row per arrival or departure at a tracked airport. Times in UTC and IST.
+    columns:
+      - name: airport_icao
+        data_tests:
+          - relationships:
+              arguments:
+                to: ref('dim_airports')
+                field: airport_icao
+      - name: hour_ist
+        data_tests:
+          - dbt_utils.accepted_range:
+              arguments: {min_value: 0, max_value: 23}
+      - name: traffic_type
+        data_tests:
+          - accepted_values:
+              arguments:
+                values: ["domestic", "international", "unknown"]
+    data_tests:
+      - dbt_utils.unique_combination_of_columns:
+          arguments:
+            combination_of_columns: [flight_id, airport_icao, movement_type]
+
+  - name: mart_data_coverage
+    description: >
+      Data-quality mart: per tracked airport per UTC day, how many flights were returned
+      and what share have an unknown origin (arrivals) or destination (departures).
+      Low share = good coverage. Feeds the dashboard's coverage view.
+    columns:
+      - name: pct_arrivals_unknown_origin
+        data_tests: &pct
+          - dbt_utils.accepted_range:
+              arguments: {min_value: 0, max_value: 1}
+      - name: pct_departures_unknown_destination
+        data_tests: *pct
+      - name: pct_unknown_other_end
+        data_tests: *pct
+      - name: is_low_coverage
+        description: True when pct_unknown_other_end exceeds var coverage_warn_unknown_share, or no flights.
+    data_tests:
+      - dbt_utils.unique_combination_of_columns:
+          arguments:
+            combination_of_columns: [airport_icao, flight_date]
+      - dbt_utils.expression_is_true:
+          arguments:
+            expression: "arrivals_unknown_origin <= arrivals and departures_unknown_destination <= departures"
+
+  - name: mart_daily_airport_traffic
+    description: Daily arrivals, departures and domestic/international split per tracked airport.
+    data_tests:
+      - dbt_utils.unique_combination_of_columns:
+          arguments:
+            combination_of_columns: [airport_icao, flight_date]
+      - dbt_utils.expression_is_true:
+          arguments:
+            expression: "arrivals + departures = total_movements"
+      - dbt_utils.expression_is_true:
+          arguments:
+            expression: "domestic_movements + international_movements + unknown_type_movements = total_movements"
+
+  - name: mart_routes_daily
+    description: >
+      Flights per directed route per UTC departure day. Only flights with a known origin
+      AND destination, so counts undercount real traffic (see README coverage section).
+    columns:
+      - name: flights
+        data_tests:
+          - dbt_utils.accepted_range:
+              arguments: {min_value: 1}
+    data_tests:
+      - dbt_utils.unique_combination_of_columns:
+          arguments:
+            combination_of_columns: [departure_date_utc, origin_icao, destination_icao]
+      - dbt_utils.expression_is_true:
+          arguments:
+            expression: "origin_icao <> destination_icao"
+
+  - name: mart_hourly_movements
+    description: Movements per tracked airport per IST hour per UTC day and movement type.
+    data_tests:
+      - dbt_utils.unique_combination_of_columns:
+          arguments:
+            combination_of_columns: [airport_icao, flight_date, hour_ist, movement_type]
+
+  - name: mart_airline_share_daily
+    description: Movements and share per airline (callsign prefix) per tracked airport per UTC day.
+    columns:
+      - name: share_of_airport_day
+        data_tests: *pct
+    data_tests:
+      - dbt_utils.unique_combination_of_columns:
+          arguments:
+            combination_of_columns: [airport_icao, flight_date, airline_key]
+
+  - name: mart_weekly_trends
+    description: >
+      Week-over-week change in average daily movements per tracked airport. Average-based,
+      so partial weeks remain comparable; check is_complete_week before quoting totals.
+    columns:
+      - name: days_with_data
+        data_tests:
+          - dbt_utils.accepted_range:
+              arguments: {min_value: 1, max_value: 7}
+    data_tests:
+      - dbt_utils.unique_combination_of_columns:
+          arguments:
+            combination_of_columns: [airport_icao, week_start]
