@@ -62,6 +62,13 @@ Findings:
   about 70% of flights have both an estimated origin and destination airport. The rest have
   one end unknown (usually because the other airport has poor receiver coverage), so route
   rankings are based on that ~70% subset.
+- **Coverage differs a lot by airport.** In the first days of data, the share of flights with an
+  unknown other end ranged from ~16% (Kochi) to ~40% (Delhi). Delhi's numbers are high in
+  absolute terms, but a large part of its flights come from or go to poorly covered airports.
+- **A few arrivals have no take-off time.** OpenSky only heard them on approach, so they count
+  as arrivals but never appear in routes.
+- **Daily numbers use UTC days** (the unit OpenSky is queried in), i.e. 05:30–05:30 IST.
+  Busiest-hour analysis is in local time (IST).
 - Coverage is tracked inside the pipeline itself: a data-quality model reports the share of
   flights with an unknown origin/destination per airport per day, and the dashboard shows it.
 
@@ -93,6 +100,28 @@ python -m extract.load_airports                    # --refresh to re-download
   are skipped, so re-running an interrupted backfill the next day resumes where it stopped.
 - **Raw contains each flight up to twice:** a Delhi→Mumbai flight appears in Delhi's departures
   *and* Mumbai's arrivals. Raw keeps both on purpose; dbt staging deduplicates.
+
+## Transform (dbt)
+
+```bash
+cd dbt_project
+dbt deps                 # install dbt_utils (first time only)
+dbt build                # seed + run models + run all tests, in dependency order
+dbt docs generate && dbt docs serve   # browse lineage + column docs at localhost:8080
+```
+
+| Layer | Models | Materialization |
+|---|---|---|
+| Staging | `stg_opensky__flights`, `stg_opensky__requests`, `stg_ourairports__airports` | view |
+| Intermediate | `int_flights__deduped` (one row per flight), `int_airport_movements` | view |
+| Marts | `dim_airports`, `fct_flights`, `fct_airport_movements`, `mart_daily_airport_traffic`, `mart_routes_daily`, `mart_hourly_movements`, `mart_airline_share_daily`, `mart_weekly_trends`, `mart_data_coverage` | table |
+| Seed | `airline_prefixes` (ICAO callsign prefix → airline name) | table |
+
+Tests include uniqueness of every mart grain, accepted ranges for percentages and hours,
+relationships to the airport dimension, a **dbt unit test** for callsign → airline parsing,
+a **reconciliation test** (movements in the warehouse = records returned by the API, per call),
+source freshness, and a **warning-level coverage monitor** for airport-days where more than 60%
+of flights have an unknown origin/destination.
 
 ## Setup
 
