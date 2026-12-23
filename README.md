@@ -123,6 +123,66 @@ a **reconciliation test** (movements in the warehouse = records returned by the 
 source freshness, and a **warning-level coverage monitor** for airport-days where more than 60%
 of flights have an unknown origin/destination.
 
+## Orchestration (Airflow, local, no Docker)
+
+DAG `runwayiq_daily` ([dags/runwayiq_daily.py](dags/runwayiq_daily.py)):
+`extract → load_raw → load_airports → dbt_run → dbt_test`, one UTC day per run.
+
+- **Two virtual environments.** Airflow 3.4.1's official constraints pin `pathspec==1.1.1`, but
+  dbt-core 1.12 needs `pathspec<1.1`, so pip cannot install both in one venv. Airflow lives in
+  `.venv-airflow`; the DAG runs the extractor and dbt from the main `.venv` as subprocesses.
+- **Schedule:** daily at 10:00 UTC (15:30 IST) for the previous UTC day. OpenSky publishes
+  flights in a nightly batch; in our measurements a day's data was already stable 8 hours after
+  midnight UTC, so 10:00 leaves margin.
+- **Completeness gate:** the extract fails if any airport has < 50% of its recent median
+  count (the day may be only partly published). The retry, 1 hour later, re-downloads with
+  `--force`.
+- **Retries:** extract 3× (1 h apart), other steps 2× (5 min); `dbt_test` never retries — a
+  failing data test is a real problem.
+- **Credit-aware backfills:** one day per DAG run, `max_active_runs=1`, and the extractor keeps
+  the last known credit balance in `data/state/opensky_credits.json`. If credits are too low the
+  extract task fails *without retrying* and later runs stop before making any API call.
+- **Pools:** `opensky_api` (1 slot) for the extract and `duckdb_writer` (1 slot) for every task
+  that writes to DuckDB. They serialise those tasks across *all* runs – `max_active_runs` alone
+  does not stop a backfill run overlapping a scheduled run. `scripts/airflow_start.sh` creates them.
+
+### Start / stop
+
+```bash
+scripts/install_airflow.sh        # one-time: creates .venv-airflow with the constraints file
+
+# Option A – background (recommended)
+scripts/airflow_start.sh          # UI at http://localhost:8080
+scripts/airflow_stop.sh
+
+# Option B – foreground in a terminal (Ctrl+C to stop)
+source scripts/airflow_env.sh && airflow standalone
+```
+
+The login is `admin`; the generated password is in
+`airflow_home/simple_auth_manager_passwords.json.generated`. New DAGs start **paused** – unpause
+`runwayiq_daily` in the UI (or `airflow dags unpause runwayiq_daily`), otherwise neither the
+schedule nor backfills will run.
+
+### Backfill past days
+
+```bash
+source scripts/airflow_env.sh
+# A backfill creates one run per 10:00 UTC tick between --from-date 00:00 and --to-date 00:00
+# (so the to-date's own tick is excluded), and each run processes the day BEFORE its tick.
+# This processes UTC days 2026-12-01 .. 2026-12-14:
+airflow backfill create --dag-id runwayiq_daily \
+    --from-date 2026-12-02 --to-date 2026-12-16 --max-active-runs 1
+# Days that stopped on credits: re-run the next day
+airflow backfill create --dag-id runwayiq_daily \
+    --from-date 2026-12-02 --to-date 2026-12-16 --reprocess-behavior failed
+```
+
+One airport-day costs 30 credits, so a full day (7 airports) costs 420 credits, and ~8 days fit
+in one day's 4,000-credit budget. Days already on disk cost nothing.
+`airflow standalone` uses SQLite, which allows one writer: if a CLI command reports
+`database is locked`, just run it again.
+
 ## Setup
 
 > Full instructions coming in a later phase.
