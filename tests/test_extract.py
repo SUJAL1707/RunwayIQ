@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import json
-from datetime import date
+from datetime import date, timedelta
 from pathlib import Path
 
 import pytest
@@ -167,3 +167,56 @@ def test_raw_file_is_valid_json(data_dir: Path) -> None:
     path = write_raw(date(2026, 12, 20), "VOBL", "arrival", [FLIGHT])
     assert json.loads(path.read_text())["record_count"] == 1
     assert not list(path.parent.glob("*.tmp"))  # atomic write leaves no temp files
+
+
+# ---- Phase 4 additions: clamping, completeness, persisted credit state ---------
+def test_clamp_drops_today_and_future_but_keeps_past() -> None:
+    today = date(2026, 12, 24)
+    days = extract_flights.date_range(date(2026, 12, 21), date(2026, 12, 25))
+    assert extract_flights.clamp_days(days, today=today) == [
+        date(2026, 12, 21), date(2026, 12, 22), date(2026, 12, 23)]
+
+
+def test_completeness_flags_airport_far_below_its_median(data_dir: Path) -> None:
+    target = date(2026, 12, 20)
+    for i in range(1, 6):  # 5 normal days of history: 100 arrivals + 100 departures
+        for direction in config.DIRECTIONS:
+            write_raw(target - timedelta(days=i), "VIDP", direction, [FLIGHT] * 100)
+    write_raw(target, "VIDP", "arrival", [FLIGHT] * 40)
+    write_raw(target, "VIDP", "departure", [FLIGHT] * 40)  # 80 vs median 200
+    assert extract_flights.incomplete_airports(target, ["VIDP"], 0.5) == {"VIDP": (80, 200)}
+    assert extract_flights.incomplete_airports(target, ["VIDP"], 0.3) == {}
+    assert extract_flights.check_completeness([target], ["VIDP"], 0.5) == \
+        extract_flights.EXIT_INCOMPLETE
+
+
+def test_completeness_skips_airports_without_history(data_dir: Path) -> None:
+    day = date(2026, 12, 20)
+    write_raw(day, "VOCI", "arrival", [])
+    write_raw(day, "VOCI", "departure", [])
+    assert extract_flights.incomplete_airports(day, ["VOCI"], 0.5) == {}
+
+
+def test_credit_state_persists_and_blocks_next_process(tmp_path: Path) -> None:
+    state = tmp_path / "credits.json"
+    session = FakeSession([FakeResponse(200, [], {"X-Rate-Limit-Remaining": "310"})])
+    first = OpenSkyClient("id", "s", safety_buffer=300, state_path=state, _session=session)
+    first.get_flights("arrival", "VIDP", 0, 1)
+    # A brand-new client (e.g. the next Airflow run) knows the balance without calling.
+    second = OpenSkyClient("id", "s", safety_buffer=300, state_path=state,
+                           _session=FakeSession([]))
+    assert second.credits_remaining == 310
+    with pytest.raises(CreditBudgetExhausted):
+        second.check_budget()
+
+
+def test_429_sets_blocked_until(tmp_path: Path) -> None:
+    state = tmp_path / "credits.json"
+    client = OpenSkyClient("id", "s", state_path=state, _session=FakeSession(
+        [FakeResponse(429, None, {"X-Rate-Limit-Retry-After-Seconds": "3600"})]))
+    with pytest.raises(CreditBudgetExhausted):
+        client.get_flights("arrival", "VIDP", 0, 1)
+    later = OpenSkyClient("id", "s", state_path=state, _session=FakeSession([]))
+    assert later.blocked_until is not None
+    with pytest.raises(CreditBudgetExhausted):
+        later.check_budget()
