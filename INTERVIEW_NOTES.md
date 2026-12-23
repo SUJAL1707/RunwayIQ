@@ -1,0 +1,172 @@
+# RunwayIQ – Interview Notes
+
+Personal prep notes: what I built, why, and how to explain it. Updated at the end of each phase.
+
+---
+
+## 30-second pitch
+
+> "RunwayIQ is a batch ELT pipeline that tracks flight traffic at seven major Indian airports.
+> It pulls daily arrivals and departures from the OpenSky Network API, lands the raw JSON,
+> loads it into DuckDB, and models it with dbt into marts for daily traffic, busiest routes,
+> busiest hours, airline share, week-over-week trends and data coverage. Airflow orchestrates it
+> daily with retries, a completeness check and credit-aware backfills. Everything is free and
+> runs locally on a laptop."
+
+---
+
+## Phase 0 – Validating the source before building
+
+**What I did:** wrote a small script that called the OpenSky arrivals/departures endpoints for
+candidate airports over 3 days and reported counts and data quality.
+
+**Why:** a pipeline is only as good as its source. I checked coverage *before* writing any
+pipeline code.
+
+**What I found:**
+- Delhi, Bengaluru, Chennai and Kolkata had good coverage; Mumbai was partial (~65% by rough
+  public estimates).
+- Pune (~5 flights/day) and Hyderabad (0) were effectively missing → dropped. A follow-up check
+  added Ahmedabad and Kochi instead (both well covered).
+- ~70% of flights had both origin and destination known.
+
+**How to explain the gap:** OpenSky is crowd-sourced. Volunteers run ADS-B receivers that hear
+signals broadcast by aircraft. An airport is only assigned if a receiver hears the plane near
+that airport, so airports without nearby receivers show up as "unknown" at the other end.
+
+**Likely question:** *"What would you do if the data was too sparse?"* → Switch source (e.g.
+adsb.lol open data) or reconstruct flights from live position snapshots (`/states/all`), and
+document limitations either way.
+
+---
+
+## Phase 1 – Project setup
+
+- Python 3.12 virtual environment (not the system/Anaconda Python), `requirements.txt` with
+  version **ranges** – see the Airflow clash in Phase 4 for why exact pins can hurt.
+- Secrets in `.env` (gitignored), `.env.example` committed so others know what to set.
+- `ruff` for linting, `pytest` for tests, small commits.
+
+---
+
+## Phase 2 – Extract & load
+
+**Design:** one raw JSON file per (UTC day, airport, direction), e.g.
+`data/raw/opensky/date=2026-12-20/VIDP_arrival.json`, then loaded into `raw.*` tables in DuckDB.
+
+**Key concepts:**
+- **ELT vs ETL:** load raw data first, transform inside the warehouse (dbt). The raw layer
+  keeps the source exactly as received, so transformations can be fixed and re-run without
+  re-calling the API.
+- **Idempotency:** running the same day twice gives the same result.
+  - Files are written to a temp file and then renamed (atomic) – a crash never leaves half a file.
+  - The loader does *delete this day's slice + insert* inside one transaction.
+  - Why it matters: OpenSky slightly revises past days (699 → 698 flights), so appending would
+    double-count or keep stale data.
+- **OAuth2 client credentials:** exchange client id + secret for a short-lived bearer token;
+  cache it and refresh before expiry.
+- **API budget:** 4,000 credits/day, 30 credits per airport-day call. The extractor logs the
+  planned cost, logs remaining credits after each call, and stops before a safety buffer.
+- **Logging empty calls:** `raw.opensky_requests` records every call, even ones with zero
+  flights – so "zero flights" is distinguishable from "never extracted".
+- **Raw has duplicates on purpose:** a Delhi→Mumbai flight appears in Delhi's departures *and*
+  Mumbai's arrivals (12,191 rows vs 10,031 unique flights in the first load). Dedup is a
+  transformation concern → dbt.
+- **Seed vs source:** the OurAirports CSV (86k rows, maintained upstream) is loaded as a raw
+  table and read by dbt as a *source*; dbt *seeds* are for small, hand-curated CSVs.
+
+---
+
+## Phase 3 – dbt models & tests
+
+**Layers:**
+- *Staging* (views): clean/rename/type, one model per source table. Airline prefix parsed from
+  the callsign (`IGO123` → `IGO`; `VTABC` is an aircraft registration, not an airline).
+- *Intermediate* (views): `int_flights__deduped` (one row per physical flight) and
+  `int_airport_movements` (one row per arrival/departure at a tracked airport).
+- *Marts* (tables): `dim_airports`, `fct_flights`, `fct_airport_movements` + aggregate marts.
+
+**Grain** = what one row represents. Every mart has a grain test
+(`unique_combination_of_columns`). If I can state a model's grain, I can test it.
+
+**Tests worth talking about:**
+- **Reconciliation test:** per API call, movements in the fact table = records the API
+  returned. Catches lost or duplicated rows anywhere between extract and marts.
+- **dbt unit test** for the callsign → airline parsing logic (fixed input → expected output).
+- **Coverage monitor** at *warn* severity: airport-days where >60% of flights have an unknown
+  other end. It's a source property, not a bug, so warn instead of fail.
+- Source tests: on the first run, `not_null(first_seen)` failed – 82 arrivals had no take-off
+  time (only heard on approach). Decision: keep them (they're real arrivals), make that test a
+  warning, and build the flight key from the landing time when take-off time is missing.
+
+**Design choices:**
+- Week-over-week compares **average daily** movements, so partial weeks are comparable; only
+  compares with the immediately preceding week.
+- Daily numbers use **UTC days** (the API's unit); busiest hours use **IST** (what users think in).
+  IST is a fixed +5:30, so a simple interval is enough.
+- "Tracked airports" are derived from the API calls made, so the list lives in one place.
+
+**Early results:** Mumbai→Delhi busiest domestic route, IndiGo ~47% of movements, Delhi peaks
+around 11:00–13:00 and 17:00–18:00 IST; unknown-other-end ranges from ~16% (Kochi) to ~40% (Delhi).
+
+---
+
+## Phase 4 – Airflow orchestration
+
+**DAG:** `extract → load_raw → load_airports → dbt_run → dbt_test`, one UTC day per run.
+
+**Two virtual environments (dependency isolation):**
+- Airflow's official constraints file pins exact versions of everything it depends on.
+  Airflow 3.4.1 pins `pathspec==1.1.1`; dbt-core 1.12 needs `pathspec<1.1` → pip can't satisfy
+  both (I proved it with `pip install --dry-run`).
+- Solution: Airflow in `.venv-airflow`, project + dbt in `.venv`; the DAG calls the project's
+  Python/dbt by absolute path as subprocesses.
+- **Trade-off:** + no dependency conflicts, each side upgrades independently, Airflow is only an
+  orchestrator (same pattern as running tasks in containers). − two environments to install,
+  no in-process Python calls between Airflow and project code, results passed via exit codes,
+  files and XCom instead of Python objects.
+
+**Scheduling:**
+- Runs at 10:00 UTC for the previous UTC day. OpenSky's docs only say "nightly batch", so I
+  measured: a day fetched 8.3 h after it ended was within 0.5% of later fetches; days re-fetched
+  after 2–5 days were identical. 10:00 gives margin beyond the earliest verified point.
+- **Completeness gate** as a safety net: fail if an airport has < 50% of its recent median, then
+  retry 1 h later with `--force` (re-download).
+- Airflow 3 detail: cron schedules run *at* the logical date (no data interval by default), so
+  target day = logical date − 1 day.
+
+**Retries & failure semantics:**
+- Exit codes as a contract between the extractor and Airflow: 1 = error (retry),
+  2 = credits low (`AirflowFailException` – fail **without** retry, retrying can't help),
+  3 = incomplete data (retry with re-download).
+- `dbt_test` has 0 retries: a failed data test is a real problem, not a transient one.
+
+**Credit-aware backfill:**
+- One day per run; backfill with `--max-active-runs 1`.
+- The last known credit balance is persisted to a JSON file, so a new process knows the balance
+  without spending a call; a 429 response's Retry-After is stored too.
+- When credits run low, the current run fails fast and later backfill runs stop before any call.
+  Next day: `airflow backfill create ... --reprocess-behavior failed`.
+- Days already on disk cost 0 credits (files are skipped), which makes backfills resumable.
+
+**A real bug I hit and fixed (good story):** the first backfill run overlapped with a scheduled
+run – `max_active_runs` didn't prevent it in Airflow 3 – and `load_raw` failed with a DuckDB
+lock error because dbt in the other run held DuckDB's single writer lock. Fix: **Airflow pools**
+with 1 slot – `duckdb_writer` for every task that writes to DuckDB and `opensky_api` for the
+extract – which serialise those tasks across *all* runs, scheduled or backfill.
+
+**Other gotchas:**
+- New DAGs start **paused**; backfill runs stay queued until unpaused.
+- `airflow standalone` uses SQLite (single writer) → occasional `database is locked` from the CLI;
+  retry. In production you'd use Postgres and the LocalExecutor/CeleryExecutor.
+- `--to-date` in `airflow backfill create`: runs are created for schedule ticks between the two
+  dates at midnight, so the to-date's own 10:00 tick isn't included.
+
+**Likely questions:**
+- *"Why not Docker?"* – constraint of the project (laptop, free); the two-venv setup gives the
+  same isolation benefit for this case.
+- *"How would you productionise this?"* – Postgres metadata DB, a proper executor, secrets in a
+  secrets backend instead of `.env`, alerting on failures (email/Slack callbacks), object storage
+  (S3/ADLS) for raw files, and a warehouse that supports concurrent writers.
+- *"What happens if OpenSky is down?"* – the extract task retries (3× with 1 h delay); if all
+  fail, the run fails, nothing downstream runs, and the day can be re-run later idempotently.
