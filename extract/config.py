@@ -26,6 +26,8 @@ DIRECTIONS: tuple[str, ...] = ("arrival", "departure")
 DATA_DIR = Path(os.getenv("RUNWAYIQ_DATA_DIR", PROJECT_ROOT / "data"))
 RAW_DIR = DATA_DIR / "raw" / "opensky"
 REFERENCE_DIR = DATA_DIR / "reference"
+# Last known OpenSky credit balance, shared between runs (see opensky_client.CreditState).
+CREDIT_STATE_PATH = DATA_DIR / "state" / "opensky_credits.json"
 DUCKDB_PATH = Path(os.getenv("RUNWAYIQ_DUCKDB_PATH", DATA_DIR / "runwayiq.duckdb"))
 
 # OpenSky API
