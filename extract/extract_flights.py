@@ -9,9 +9,14 @@ running the same day twice never duplicates anything. Files that already exist a
 skipped unless --force is given, which saves API credits on backfills and makes an
 interrupted backfill resumable (just run it again tomorrow).
 
+Days that OpenSky can't have yet (today or later, UTC) are dropped with a warning.
+
+Exit codes: 0 ok, 1 error, 2 stopped to protect API credits, 3 data looks incomplete.
+
 Usage:
     python -m extract.extract_flights --date 2026-12-20
     python -m extract.extract_flights --start 2026-12-01 --end 2026-12-20
+    python -m extract.extract_flights --date 2026-12-20 --min-completeness 0.5 --force
 """
 
 from __future__ import annotations
@@ -20,6 +25,7 @@ import argparse
 import json
 import logging
 import os
+import statistics
 import sys
 import tempfile
 import time
@@ -35,6 +41,7 @@ log = logging.getLogger(__name__)
 EXIT_OK = 0
 EXIT_ERROR = 1
 EXIT_PARTIAL_CREDITS = 2  # stopped early to protect the daily credit limit
+EXIT_INCOMPLETE = 3  # extracted, but counts look like OpenSky hasn't finished publishing
 
 
 @dataclass(frozen=True)
@@ -108,12 +115,66 @@ def run_task(client: OpenSkyClient, task: Task) -> int:
     return len(resp.flights)
 
 
-def extract(days: list[date], airports: list[str], force: bool = False) -> int:
+def clamp_days(days: list[date], today: date | None = None) -> list[date]:
+    """Drop days that OpenSky can't have yet (today or later, UTC) and log it.
+
+    OpenSky builds flights in a nightly batch, so the latest complete day is yesterday (UTC).
+    A range like "last 7 days up to today" is clamped instead of rejected.
+    """
+    latest_allowed = (today or datetime.now(UTC).date()) - timedelta(days=1)
+    kept = [d for d in days if d <= latest_allowed]
+    dropped = len(days) - len(kept)
+    if dropped:
+        log.warning(
+            "Clamped end date to %s (yesterday, UTC): skipped %d day(s) that OpenSky has not "
+            "published yet", latest_allowed, dropped,
+        )
+    return kept
+
+
+def record_counts(day: date, airport: str) -> int | None:
+    """Arrivals + departures stored for an airport-day, or None if not fully extracted."""
+    total = 0
+    for direction in config.DIRECTIONS:
+        path = raw_path(day, airport, direction)
+        if not path.exists():
+            return None
+        total += json.loads(path.read_text())["record_count"]
+    return total
+
+
+def incomplete_airports(
+    day: date, airports: list[str], min_ratio: float, lookback_days: int = 7
+) -> dict[str, tuple[int, float]]:
+    """Airports whose count for `day` is below `min_ratio` x their median over the previous
+    `lookback_days` extracted days. Catches a day that OpenSky has only partly published.
+    Airports with fewer than 3 baseline days are not checked (not enough history)."""
+    flagged: dict[str, tuple[int, float]] = {}
+    for airport in airports:
+        current = record_counts(day, airport)
+        history = [
+            n for i in range(1, lookback_days + 1)
+            if (n := record_counts(day - timedelta(days=i), airport)) is not None
+        ]
+        if current is None or len(history) < 3:
+            continue
+        baseline = statistics.median(history)
+        if baseline > 0 and current < min_ratio * baseline:
+            flagged[airport] = (current, baseline)
+    return flagged
+
+
+def extract(
+    days: list[date],
+    airports: list[str],
+    force: bool = False,
+    min_completeness: float | None = None,
+) -> int:
     """Extract all (day, airport, direction) combinations. Returns an exit code."""
-    latest_allowed = datetime.now(UTC).date() - timedelta(days=1)
-    if max(days) > latest_allowed:
-        log.error("OpenSky publishes flights in a nightly batch; latest day allowed is %s",
-                  latest_allowed)
+    days = clamp_days(days)
+    if not days:
+        log.error("No days left to extract after clamping – all requested days are in the "
+                  "future or today (UTC).")
         return EXIT_ERROR
 
     tasks = plan_tasks(days, airports, force)
@@ -127,7 +188,7 @@ def extract(days: list[date], airports: list[str], force: bool = False) -> int:
     )
     if not tasks:
         log.info("Nothing to do.")
-        return EXIT_OK
+        return check_completeness(days, airports, min_completeness)
     if needed > config.DAILY_CREDIT_LIMIT - config.CREDIT_SAFETY_BUFFER:
         log.warning("This needs more than one day's credits. It will stop at the safety "
                     "buffer; re-run tomorrow to resume (finished files are skipped).")
@@ -135,7 +196,15 @@ def extract(days: list[date], airports: list[str], force: bool = False) -> int:
     if not (config.OPENSKY_CLIENT_ID and config.OPENSKY_CLIENT_SECRET):
         log.error("OPENSKY_CLIENT_ID / OPENSKY_CLIENT_SECRET missing – see .env.example")
         return EXIT_ERROR
-    client = OpenSkyClient(config.OPENSKY_CLIENT_ID, config.OPENSKY_CLIENT_SECRET)
+    client = OpenSkyClient(
+        config.OPENSKY_CLIENT_ID, config.OPENSKY_CLIENT_SECRET,
+        state_path=config.CREDIT_STATE_PATH,
+    )
+    try:
+        client.check_budget()  # uses the persisted balance: may stop before any call
+    except CreditBudgetExhausted as exc:
+        log.warning("Not starting – protecting credits: %s", exc)
+        return EXIT_PARTIAL_CREDITS
 
     done = 0
     try:
@@ -152,6 +221,21 @@ def extract(days: list[date], airports: list[str], force: bool = False) -> int:
         return EXIT_ERROR
 
     log.info("Done: %d calls, credits remaining: %s", client.calls_made, client.credits_remaining)
+    return check_completeness(days, airports, min_completeness)
+
+
+def check_completeness(days: list[date], airports: list[str], min_ratio: float | None) -> int:
+    if min_ratio is None:
+        return EXIT_OK
+    problems = {d: f for d in days if (f := incomplete_airports(d, airports, min_ratio))}
+    for day, flagged in problems.items():
+        for airport, (current, baseline) in flagged.items():
+            log.error("%s %s looks incomplete: %d records vs recent median %.0f (< %.0f%%)",
+                      day, airport, current, baseline, min_ratio * 100)
+    if problems:
+        log.error("Data may not be fully published yet – retry later with --force.")
+        return EXIT_INCOMPLETE
+    log.info("Completeness check passed (threshold %.0f%% of recent median).", min_ratio * 100)
     return EXIT_OK
 
 
@@ -163,6 +247,10 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--end", type=date.fromisoformat, help="last UTC day of a range (inclusive)")
     p.add_argument("--airports", nargs="+", default=list(config.AIRPORTS))
     p.add_argument("--force", action="store_true", help="re-download files that already exist")
+    p.add_argument(
+        "--min-completeness", type=float, default=None, metavar="RATIO",
+        help="fail (exit 3) if an airport-day has fewer records than RATIO x its recent median",
+    )
     args = p.parse_args(argv)
     if args.start and not args.end:
         p.error("--start requires --end")
@@ -173,7 +261,7 @@ def main(argv: list[str] | None = None) -> int:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
     args = parse_args(argv)
     days = [args.date] if args.date else date_range(args.start, args.end)
-    return extract(days, args.airports, force=args.force)
+    return extract(days, args.airports, force=args.force, min_completeness=args.min_completeness)
 
 
 if __name__ == "__main__":
