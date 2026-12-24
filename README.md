@@ -135,8 +135,9 @@ DAG `runwayiq_daily` ([dags/runwayiq_daily.py](dags/runwayiq_daily.py)):
   flights in a nightly batch; in our measurements a day's data was already stable 8 hours after
   midnight UTC, so 10:00 leaves margin.
 - **Completeness gate:** the extract fails if any airport has < 50% of its recent median
-  count (the day may be only partly published). The retry, 1 hour later, re-downloads with
-  `--force`.
+  count (the day may be only partly published). That airport-day's files are moved to
+  `_incomplete/`, and the retry, 1 hour later, re-downloads only those – retries never
+  re-download files that already passed.
 - **Retries:** extract 3× (1 h apart), other steps 2× (5 min); `dbt_test` never retries — a
   failing data test is a real problem.
 - **Credit-aware backfills:** one day per DAG run, `max_active_runs=1`, and the extractor keeps
@@ -180,6 +181,11 @@ airflow backfill create --dag-id runwayiq_daily \
 
 One airport-day costs 30 credits, so a full day (7 airports) costs 420 credits, and ~8 days fit
 in one day's 4,000-credit budget. Days already on disk cost nothing.
+**Keep the Mac awake while Airflow runs.** `airflow_start.sh` wraps Airflow in `caffeinate -i`,
+which prevents idle sleep but *not* lid-closed sleep. If the laptop sleeps mid-run, Airflow's
+task tokens expire, tasks are marked failed, and the next attempt can collide with a still-alive
+process holding the DuckDB lock. Re-run those days with `--reprocess-behavior failed`.
+
 `airflow standalone` uses SQLite, which allows one writer: if a CLI command reports
 `database is locked`, just run it again.
 

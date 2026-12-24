@@ -130,15 +130,16 @@ around 11:00–13:00 and 17:00–18:00 IST; unknown-other-end ranges from ~16% (
 - Runs at 10:00 UTC for the previous UTC day. OpenSky's docs only say "nightly batch", so I
   measured: a day fetched 8.3 h after it ended was within 0.5% of later fetches; days re-fetched
   after 2–5 days were identical. 10:00 gives margin beyond the earliest verified point.
-- **Completeness gate** as a safety net: fail if an airport has < 50% of its recent median, then
-  retry 1 h later with `--force` (re-download).
+- **Completeness gate** as a safety net: fail if an airport has < 50% of its recent median.
+  The suspicious airport-day files are *quarantined* (moved to `_incomplete/`), so the retry 1 h
+  later re-downloads only those – 60 credits instead of 420.
 - Airflow 3 detail: cron schedules run *at* the logical date (no data interval by default), so
   target day = logical date − 1 day.
 
 **Retries & failure semantics:**
 - Exit codes as a contract between the extractor and Airflow: 1 = error (retry),
   2 = credits low (`AirflowFailException` – fail **without** retry, retrying can't help),
-  3 = incomplete data (retry with re-download).
+  3 = incomplete data (retry; only the quarantined files are re-downloaded).
 - `dbt_test` has 0 retries: a failed data test is a real problem, not a transient one.
 
 **Credit-aware backfill:**
@@ -154,6 +155,21 @@ run – `max_active_runs` didn't prevent it in Airflow 3 – and `load_raw` fail
 lock error because dbt in the other run held DuckDB's single writer lock. Fix: **Airflow pools**
 with 1 slot – `duckdb_writer` for every task that writes to DuckDB and `opensky_api` for the
 extract – which serialise those tasks across *all* runs, scheduled or backfill.
+
+**Second real incident – the laptop went to sleep mid-backfill (good "debugging" story):**
+- Symptom: 15-second tasks took 30+ minutes and failed; logs showed `Signature has expired` /
+  `Invalid auth token`, DuckDB lock errors and network errors.
+- Investigation: task timestamps had gaps → `pmset -g log` showed the Mac entered clamshell sleep
+  3 minutes after the backfill started and only woke for ~2 seconds every ~15 minutes.
+- Root cause: Airflow 3 task processes talk to the API server with short-lived signed (JWT)
+  tokens; they expired across sleeps, Airflow marked tasks as failed and started retries while
+  the original dbt process was still alive and holding DuckDB's lock.
+- It also exposed a design flaw: retries re-downloaded with `--force` on *any* failure, which
+  wastes credits and needed the network. Fixed with the quarantine approach above, wrapped the
+  token request's network errors into a clean `OpenSkyError`, and run Airflow under
+  `caffeinate -i`.
+- Lesson: a laptop isn't a server. That's the argument for a scheduled cloud runner (e.g.
+  GitHub Actions) for the "always-on" version.
 
 **Other gotchas:**
 - New DAGs start **paused**; backfill runs stay queued until unpaused.
