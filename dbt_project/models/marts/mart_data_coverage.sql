@@ -54,9 +54,11 @@ scored as (
     from joined
 ),
 
--- Volume check: the day's movements vs the same airport's median over the previous 7 days.
--- Catches coverage gaps that unknown-share can't see, e.g. local receivers being offline
--- (Ahmedabad on 2026-12-23 returned ~100 flights against a usual ~280).
+-- Volume check: the day's movements vs the same airport's median over the 7 days before AND
+-- after it (the current day excluded). Catches coverage gaps that unknown-share can't see,
+-- e.g. local receivers being offline (Ahmedabad returned ~50 flights/day on 9-12 Dec and ~100
+-- on 23 Dec, against a usual ~280). Looking both ways matters for the first days of history,
+-- which have nothing before them. (The extractor's live gate can only look backwards.)
 with_baseline as (
     select
         *,
@@ -64,7 +66,7 @@ with_baseline as (
         count(*) over w7                   as baseline_days
     from scored
     window w7 as (partition by airport_icao order by flight_date
-                  rows between 7 preceding and 1 preceding)
+                  rows between 7 preceding and 7 following exclude current row)
 )
 
 select

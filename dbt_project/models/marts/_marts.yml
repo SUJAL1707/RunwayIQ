@@ -60,8 +60,8 @@ models:
         description: True when pct_unknown_other_end exceeds var coverage_warn_unknown_share, or no flights.
       - name: volume_vs_recent_median
         description: >
-          total_movements / median of the airport's previous 7 days (null with < 3 days of
-          history). Well below 1 usually means local receivers were offline, not fewer flights.
+          total_movements / median of the airport's 7 days before and after (current day
+          excluded; null with < 3 such days). Well below 1 usually means local receivers were offline, not fewer flights.
       - name: is_low_volume
         description: True when volume_vs_recent_median is below var low_volume_ratio.
     data_tests:
