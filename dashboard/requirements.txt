@@ -1,0 +1,10 @@
+# Dependencies for the hosted dashboard only (Streamlit Community Cloud picks up the
+# requirements file next to the entrypoint, dashboard/app.py). The pipeline (dbt, DuckDB
+# loaders, Airflow) is NOT needed to serve the app – it only reads the Parquet snapshot.
+streamlit>=1.60,<2
+pandas>=3.0,<4
+pyarrow>=20
+plotly>=7.0,<8
+# Imported via dashboard.export_marts / extract.config (constants only):
+duckdb>=2.0,<3
+python-dotenv>=1.0,<2
