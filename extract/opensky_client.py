@@ -100,15 +100,18 @@ class OpenSkyClient:
         Cached and refreshed one minute before expiry."""
         if self._token and time.time() < self._token_expires_at - 60:
             return self._token
-        resp = self._session.post(
-            config.OPENSKY_TOKEN_URL,
-            data={
-                "grant_type": "client_credentials",
-                "client_id": self.client_id,
-                "client_secret": self.client_secret,
-            },
-            timeout=30,
-        )
+        try:
+            resp = self._session.post(
+                config.OPENSKY_TOKEN_URL,
+                data={
+                    "grant_type": "client_credentials",
+                    "client_id": self.client_id,
+                    "client_secret": self.client_secret,
+                },
+                timeout=30,
+            )
+        except requests.RequestException as exc:
+            raise OpenSkyError(f"Token request failed: {exc}") from exc
         if resp.status_code != 200:
             raise OpenSkyError(f"Token request failed: HTTP {resp.status_code}")
         payload = resp.json()
