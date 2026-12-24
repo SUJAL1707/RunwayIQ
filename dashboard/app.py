@@ -1,13 +1,13 @@
 """RunwayIQ dashboard – flight movements at 7 Indian airports, built on the dbt marts.
 
 Run:  streamlit run dashboard/app.py
-Reads only data/dashboard.duckdb (written by `python -m dashboard.export_marts`).
+Reads only the Parquet snapshot in dashboard/data/ (written by `python -m dashboard.export_marts`).
 """
 
 from __future__ import annotations
 
 import sys
-from datetime import timedelta
+from datetime import date, timedelta
 from pathlib import Path
 
 import pandas as pd
@@ -18,7 +18,7 @@ import streamlit as st
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))  # `streamlit run` from anywhere
 
 from dashboard import charts  # noqa: E402
-from dashboard.data import snapshot_path, snapshot_version, table  # noqa: E402
+from dashboard.data import snapshot_dir, snapshot_info, snapshot_version, table  # noqa: E402
 from extract.config import AIRPORTS  # noqa: E402
 
 st.set_page_config(page_title="RunwayIQ", page_icon="✈️", layout="wide")
@@ -27,13 +27,13 @@ version = snapshot_version()
 if version is None:
     st.title("RunwayIQ")
     st.error(
-        f"No dashboard snapshot found at `{snapshot_path()}`.\n\n"
+        f"No dashboard snapshot found in `{snapshot_dir()}`.\n\n"
         "Run the pipeline (Airflow) or `python -m dashboard.export_marts` first."
     )
     st.stop()
 
 # ---- load ----------------------------------------------------------------------------
-info = table("snapshot_info", version).iloc[0]
+info = snapshot_info(version)
 daily = table("mart_daily_airport_traffic", version)
 coverage = table("mart_data_coverage", version)
 routes = table("mart_routes_daily", version)
@@ -63,7 +63,7 @@ def with_label(df: pd.DataFrame, col: str = "airport_icao") -> pd.DataFrame:
 
 
 # ---- sidebar filters -------------------------------------------------------------------
-first_day, last_day = info["first_day"], info["last_day"]
+first_day, last_day = date.fromisoformat(info["first_day"]), date.fromisoformat(info["last_day"])
 with st.sidebar:
     st.header("Filters")
     picked = st.date_input(
@@ -105,6 +105,13 @@ st.markdown(
     f"Flight movements (arrivals + departures) at **{len(chosen)} Indian airports**, "
     f"**{start:%d %b} – {end:%d %b %Y}** (UTC days). Counts come from a crowd-sourced "
     "receiver network and **undercount real traffic** – see *Data coverage*."
+)
+# Attribution + full date range in the main area too: on phones the sidebar starts collapsed.
+st.caption(
+    f"Data: [OpenSky Network](https://opensky-network.org) · "
+    f"covers **{first_day:%d %b} – {last_day:%d %b %Y}** "
+    f"({(last_day - first_day).days + 1} UTC days) · "
+    f"updated {pd.Timestamp(info['exported_at']):%d %b %Y %H:%M} UTC"
 )
 
 flagged = cov[cov["is_low_volume"]]
@@ -302,6 +309,15 @@ with tabs[4]:
 
 # ---- 6. coverage -------------------------------------------------------------------------
 with tabs[5]:
+    st.info(
+        "**Why Pune and Hyderabad are missing.** Before building the pipeline, a 3-day check "
+        "found OpenSky returned only ~5 flights/day for Pune (VAPO) and none for Hyderabad "
+        "(VOHS). Neither airport ever appeared as the origin of flights arriving in Delhi "
+        "either – there are simply no volunteer receivers close enough to hear aircraft "
+        "taking off or landing there. Both were dropped and replaced by Ahmedabad and Kochi, "
+        "which are well covered. Mumbai is kept but only partly covered.",
+        icon="ℹ️",
+    )
     st.markdown(
         "OpenSky only knows a flight's origin or destination if a volunteer receiver heard "
         "it near that airport. **Unknown other end** = share of a day's movements whose "
