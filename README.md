@@ -211,13 +211,32 @@ movements per day, week over week) and **data coverage** (unknown-share heatmap 
 airport-days). Every chart has a data table, and low-volume days trigger a warning banner.
 
 - **Reads a snapshot, not the warehouse.** DuckDB allows one writer, and while Airflow writes
-  to `runwayiq.duckdb` no other process can even open it read-only. So the DAG's last task
-  copies the mart tables into a small `data/dashboard.duckdb` (~2 MB) via a temp file and an
-  atomic rename. The dashboard opens it read-only per query and caches results; a new
-  snapshot is picked up automatically.
+  to `runwayiq.duckdb` no other process can even open it read-only. So the DAG's last task,
+  `publish_dashboard`, exports the aggregated marts (no raw or per-flight data) as Parquet to
+  `dashboard/data/` plus a `manifest.json` with the date range and row counts – **~121 KB in
+  total**. Files are staged in a temp folder and moved into place with the manifest last; the
+  dashboard caches on the manifest's timestamp, so a new snapshot is picked up automatically.
+- **Why Parquet, not a DuckDB file:** the same data is ~13x smaller (154 KB vs 2 MB), and the
+  snapshot is committed to git on every refresh. Rows are written in a fixed order, so an
+  unchanged re-export is byte-identical and creates no diff.
+- **The snapshot is the only data in git.** `.gitignore` ignores every `*.duckdb` and all of
+  `data/`, with an exception for `dashboard/data/*.parquet` and `manifest.json` only.
 - **Only tested data is shown.** `publish_dashboard` runs only after `dbt_test` passes.
+- **Attribution and date range** are shown at the top of the page (not only in the sidebar,
+  which starts collapsed on phones). The coverage tab explains the Pune/Hyderabad gap.
 - **Colours** follow the entity (Delhi is always blue, IndiGo is always blue in the airline
   view), were checked for colour-blind separation, and switch to their own dark-mode set.
+
+### Deploy to Streamlit Community Cloud (free)
+
+1. Commit and push the snapshot: `git add dashboard/data && git commit -m "Refresh dashboard snapshot"`.
+2. On [share.streamlit.io](https://share.streamlit.io): **Create app** → repo `SUJAL1707/runwayiq`,
+   branch `main`, main file `dashboard/app.py`, Python 3.12.
+3. Cloud installs `dashboard/requirements.txt` (Streamlit, pandas, Plotly – not dbt/Airflow).
+   No secrets are needed: the app only reads the committed snapshot.
+
+The hosted app shows the data as of the last pushed snapshot. Locally, Airflow refreshes the
+snapshot daily; push it to update the hosted app (Phase 6 can automate this with GitHub Actions).
 
 ## Setup
 

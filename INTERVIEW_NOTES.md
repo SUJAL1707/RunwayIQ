@@ -214,13 +214,24 @@ warns when the selected range contains low-volume (receiver-gap) days.
 **The key design decision – serving layer separate from the warehouse:**
 - DuckDB is single-writer, and while a process writes, *no other process can open the file*,
   not even read-only. A dashboard holding the warehouse open would break Airflow's loads.
-- So the DAG's last task (`publish_dashboard`) copies the marts into a small snapshot file:
-  write to a temp file → `os.replace` (atomic rename) → readers see the old or the new
-  version, never half of one. It's the same idea as "publishing" a dataset to a serving layer.
+- So the DAG's last task (`publish_dashboard`) exports the aggregated marts as **Parquet**
+  files to `dashboard/data/` plus a `manifest.json` (date range, row counts, export time).
+  It's the same idea as "publishing" a dataset to a serving layer.
+- Files are staged in a temp folder, moved into place, **manifest last**. The dashboard caches
+  on the manifest's timestamp, so it only reloads once a complete snapshot is in place.
 - It runs only after `dbt_test` passes, so the dashboard never shows untested data.
-- The dashboard opens the snapshot read-only per query and caches results in memory; the cache
-  key includes the file's modification time, so a new snapshot shows up automatically.
-- Bonus: the snapshot is ~2 MB, so it could be shipped to a hosted dashboard later.
+- **The snapshot is committed to git** (~121 KB) so the free hosted app has data, and it's the
+  *only* data in git: `.gitignore` ignores all `*.duckdb` and `data/`, with an exception for
+  `dashboard/data/*.parquet` + `manifest.json`. No raw or per-flight data is published.
+
+**Why Parquet over a DuckDB file for the snapshot (a measured decision):**
+- First version was a DuckDB file: 2 MB. The same tables as zstd Parquet: 154 KB, ~121 KB
+  once rows are sorted. ~13-17x smaller matters because git keeps *every* committed version.
+- Parquet files are plain files – no lock at all, unlike opening a DuckDB database.
+- Sorted rows (`ORDER BY ALL`) make the export **deterministic**: unchanged data → identical
+  bytes → no git diff, so the history only grows when the data really changes.
+- Type gotcha: DuckDB's `sum()` returns HUGEINT (128-bit), which Parquet stores as DECIMAL and
+  pandas reads as slow Python `Decimal` objects – the export casts to BIGINT/DOUBLE (tested).
 
 **Chart choices (be ready to justify):**
 - Lines for change over time, horizontal bars for rankings (long route labels read well),
@@ -232,8 +243,23 @@ warns when the selected range contains low-volume (receiver-gap) days.
   both ends known, and weeks with receiver gaps are called out.
 
 **Testing a UI:** Streamlit's `AppTest` runs the whole app headless in pytest and fails on any
-exception; the export has its own unit tests (copies marts, trims the 86k-row airport table to
-the ~420 airports used, swaps atomically).
+exception; it also asserts the OpenSky attribution, the date range and the Pune/Hyderabad note
+are on the page. The export has its own unit tests (Parquet + manifest, airport table trimmed
+from 86k rows to the ~420 used, HUGEINT casting, byte-identical re-export, stale-file cleanup).
+
+**Mobile:** the sidebar starts collapsed on phones, so attribution and the covered date range
+are also shown at the top of the main page, not only in the sidebar.
+
+**Deploying for free:** Streamlit Community Cloud runs `dashboard/app.py` from the GitHub repo
+and installs only `dashboard/requirements.txt` (Streamlit, pandas, Plotly) – the hosted app
+needs no secrets, dbt or Airflow because it only reads the committed snapshot.
+
+**The completeness gate meeting a real gap (Phase 4 → 5 story):** on 23 Dec Ahmedabad
+returned 100 records vs a median of 281 – traffic normal until ~07:00 UTC, then almost
+nothing (receivers offline). The gate quarantined it; the retry an hour later re-downloaded
+just that airport (60 credits), got *identical* counts, and accepted it as a coverage gap
+because identical downloads mean OpenSky had finished publishing. The coverage mart now also
+flags days far below the airport's usual volume, and the dashboard warns about them.
 
 **Gotcha:** setting a custom colour in `.streamlit/config.toml` creates a fixed light theme and
 turns off automatic dark mode – the page stayed light while the charts switched to dark colours.
