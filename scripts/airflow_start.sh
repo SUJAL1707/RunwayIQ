@@ -16,7 +16,9 @@ airflow db migrate > "$AIRFLOW_HOME/migrate.log" 2>&1
 airflow pools set opensky_api 1 "Serialise OpenSky API calls (credit budget)" > /dev/null
 airflow pools set duckdb_writer 1 "DuckDB allows a single writer process" > /dev/null
 
-nohup airflow standalone > "$AIRFLOW_HOME/standalone.log" 2>&1 &
+# caffeinate -i keeps the Mac from IDLE-sleeping while Airflow runs (it cannot prevent
+# lid-closed sleep). Sleeping mid-task expires Airflow's task tokens and orphans processes.
+nohup caffeinate -i airflow standalone > "$AIRFLOW_HOME/standalone.log" 2>&1 &
 echo $! > "$PID_FILE"
 echo "Airflow starting (pid $!). First start takes ~1 min."
 echo "UI:       http://localhost:8080"

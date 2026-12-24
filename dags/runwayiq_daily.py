@@ -12,8 +12,8 @@ Schedule
 Runs daily at 10:00 UTC for the *previous* UTC day. OpenSky builds flights in a nightly
 batch; in our measurements a day was already complete 8 h after it ended, so 10:00 gives
 margin. A completeness gate (each airport >= 50% of its recent median) catches a day that
-was only partly published: the extract task then fails, and its retry (1 h later)
-re-downloads with --force.
+was only partly published: the suspicious airport-day files are quarantined, the extract
+task fails, and its retry (1 h later) re-downloads only those airport-days.
 
 Credits & backfills
 -------------------
@@ -99,8 +99,9 @@ def runwayiq_daily() -> None:
             str(MAIN_PYTHON), "-m", "extract.extract_flights",
             "--date", target, "--min-completeness", str(MIN_COMPLETENESS),
         ]
-        # On a retry, re-download: the first attempt may have saved incomplete data.
-        if context["params"].get("force") or ti.try_number > 1:
+        # Retries do NOT force a re-download: files that passed are kept (no wasted credits);
+        # files that failed the completeness gate were quarantined, so only they are re-fetched.
+        if context["params"].get("force"):
             cmd.append("--force")
         log.info("Target day %s (try %s): %s", target, ti.try_number, " ".join(cmd))
 
@@ -116,7 +117,7 @@ def runwayiq_daily() -> None:
                 "Not retrying – re-run this day after credits reset."
             )
         if proc.returncode == EXIT_INCOMPLETE:
-            raise RuntimeError(f"{target} looks incompletely published; will retry with --force")
+            raise RuntimeError(f"{target} looks incompletely published; will retry")
         if proc.returncode != 0:
             raise RuntimeError(f"Extractor failed with exit code {proc.returncode}")
         return target
