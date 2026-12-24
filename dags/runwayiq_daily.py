@@ -153,7 +153,7 @@ def runwayiq_daily() -> None:
         retries=0,  # a failing data test is a real problem, not a transient one
     )
 
-    # Copies the marts into data/dashboard.duckdb (atomic swap) for Streamlit. Runs only
+    # Exports the marts as Parquet to dashboard/data/ (committed; see export_marts). Runs only
     # after dbt_test passes, so the dashboard never shows untested data. In the DuckDB pool
     # because even a read-only open of the warehouse conflicts with a writer.
     publish_dashboard = BashOperator(

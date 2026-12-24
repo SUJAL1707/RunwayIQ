@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import json
 import os
 from pathlib import Path
 
 import duckdb
+import pandas as pd
 import pytest
 
 from dashboard import export_marts
@@ -26,41 +28,64 @@ def make_warehouse(path: Path) -> None:
         """)
 
 
-def test_export_copies_marts_and_trims_airports(tmp_path: Path) -> None:
-    warehouse, target = tmp_path / "wh.duckdb", tmp_path / "out" / "dashboard.duckdb"
+def test_export_writes_parquet_and_trims_airports(tmp_path: Path) -> None:
+    warehouse, target = tmp_path / "wh.duckdb", tmp_path / "out"
     make_warehouse(warehouse)
-    counts = export_marts.export(warehouse, target)
-    assert counts["mart_daily_airport_traffic"] == 1
+    manifest = export_marts.export(warehouse, target)
+    assert manifest["tables"]["mart_daily_airport_traffic"] == 1
     # Tracked (VIDP) + airports that appear in routes (VABB); not the other ~86k (KJFK).
-    assert counts["dim_airports"] == 2
-    with duckdb.connect(str(target), read_only=True) as con:
-        assert con.execute("SELECT last_day FROM snapshot_info").fetchone()[0].isoformat() \
-            == "2026-12-20"
-    assert not list(target.parent.glob(".*.tmp"))  # temp file was swapped into place
+    assert manifest["tables"]["dim_airports"] == 2
+    assert manifest["first_day"] == manifest["last_day"] == "2026-12-20"
+    assert json.loads((target / "manifest.json").read_text()) == manifest
+    assert sorted(p.stem for p in target.glob("*.parquet")) == sorted(
+        [*export_marts.MART_TABLES, "dim_airports"])
+    assert not (tmp_path / ".out.tmp").exists()  # staging folder cleaned up
 
 
-def test_export_replaces_existing_snapshot(tmp_path: Path) -> None:
-    warehouse, target = tmp_path / "wh.duckdb", tmp_path / "dashboard.duckdb"
+def test_export_casts_hugeint_for_pandas(tmp_path: Path) -> None:
+    """sum() gives HUGEINT in DuckDB; it must arrive in pandas as a plain integer."""
+    warehouse, target = tmp_path / "wh.duckdb", tmp_path / "out"
+    make_warehouse(warehouse)
+    with duckdb.connect(str(warehouse)) as con:
+        con.execute("CREATE OR REPLACE TABLE marts.mart_weekly_trends AS "
+                    "SELECT DATE '2026-12-14' AS week_start, sum(x)::HUGEINT AS total, "
+                    "round(avg(x), 1)::DECIMAL(9,1) AS avg_daily FROM range(5) t(x)")
+    export_marts.export(warehouse, target)
+    df = pd.read_parquet(target / "mart_weekly_trends.parquet")
+    assert str(df["total"].dtype) == "int64"
+    assert str(df["avg_daily"].dtype) == "float64"
+
+
+def test_reexport_is_byte_identical_and_removes_stale_files(tmp_path: Path) -> None:
+    warehouse, target = tmp_path / "wh.duckdb", tmp_path / "out"
     make_warehouse(warehouse)
     export_marts.export(warehouse, target)
-    export_marts.export(warehouse, target)  # second run overwrites cleanly
-    assert target.exists()
+    before = (target / "mart_routes_daily.parquet").read_bytes()
+    (target / "old_mart.parquet").write_bytes(b"stale")
+    export_marts.export(warehouse, target)
+    assert (target / "mart_routes_daily.parquet").read_bytes() == before  # no git churn
+    assert not (target / "old_mart.parquet").exists()
 
 
 def test_export_fails_cleanly_without_warehouse(tmp_path: Path) -> None:
     assert export_marts.main(["--warehouse", str(tmp_path / "missing.duckdb"),
-                              "--target", str(tmp_path / "d.duckdb")]) == 1
+                              "--target", str(tmp_path / "out")]) == 1
 
 
-SNAPSHOT = Path(os.environ.get("RUNWAYIQ_DASHBOARD_DB", ROOT / "data" / "dashboard.duckdb"))
+SNAPSHOT = Path(os.environ.get("RUNWAYIQ_SNAPSHOT_DIR", ROOT / "dashboard" / "data"))
 
 
-@pytest.mark.skipif(not SNAPSHOT.exists(), reason="no dashboard snapshot (run the pipeline)")
+@pytest.mark.skipif(not (SNAPSHOT / "manifest.json").exists(),
+                    reason="no dashboard snapshot (run the pipeline)")
 def test_app_renders_without_errors(monkeypatch: pytest.MonkeyPatch) -> None:
     from streamlit.testing.v1 import AppTest
 
-    monkeypatch.setenv("RUNWAYIQ_DASHBOARD_DB", str(SNAPSHOT))
+    monkeypatch.setenv("RUNWAYIQ_SNAPSHOT_DIR", str(SNAPSHOT))
     at = AppTest.from_file(str(ROOT / "dashboard" / "app.py"), default_timeout=60).run()
     assert not at.exception, at.exception
     assert len(at.tabs) == 6
     assert at.metric[0].label == "Movements"
+    captions = " ".join(c.value for c in at.caption)
+    assert "OpenSky Network" in captions  # attribution visible in the main area
+    assert "covers" in captions  # full date range shown
+    assert any("Pune" in i.value and "Hyderabad" in i.value for i in at.info)
