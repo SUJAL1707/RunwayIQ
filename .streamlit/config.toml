@@ -1,0 +1,6 @@
+# Streamlit settings (secrets would go in secrets.toml, which is gitignored).
+# No [theme] override on purpose: a custom theme disables automatic light/dark mode,
+# and the chart colours in dashboard/charts.py follow the viewer's light/dark setting.
+
+[browser]
+gatherUsageStats = false
