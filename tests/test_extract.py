@@ -248,3 +248,34 @@ def test_token_network_error_becomes_opensky_error() -> None:
     client = OpenSkyClient("id", "s", _session=DownSession([]))  # type: ignore[arg-type]
     with pytest.raises(OpenSkyError, match="Token request failed"):
         client.get_flights("arrival", "VIDP", 0, 1)
+
+
+def test_identical_redownload_is_accepted_as_coverage_gap(data_dir: Path) -> None:
+    target = date(2026, 12, 20)
+    for i in range(1, 4):
+        for direction in config.DIRECTIONS:
+            write_raw(target - timedelta(days=i), "VAAH", direction, [FLIGHT] * 100)
+    for direction in config.DIRECTIONS:
+        write_raw(target, "VAAH", direction, [FLIGHT] * 10)
+    # 1st check: low -> quarantined, retry needed.
+    assert extract_flights.check_completeness([target], ["VAAH"], 0.5) == \
+        extract_flights.EXIT_INCOMPLETE
+    # Retry downloads the same counts -> publishing has finished: accept, don't retry forever.
+    for direction in config.DIRECTIONS:
+        write_raw(target, "VAAH", direction, [FLIGHT] * 10)
+    assert extract_flights.check_completeness([target], ["VAAH"], 0.5) == \
+        extract_flights.EXIT_OK
+    arrival = extract_flights.raw_path(target, "VAAH", "arrival")
+    assert arrival.exists() and not (arrival.parent / "_incomplete" / arrival.name).exists()
+
+
+def test_changed_redownload_is_still_treated_as_publishing(data_dir: Path) -> None:
+    target = date(2026, 12, 20)
+    for i in range(1, 4):
+        for direction in config.DIRECTIONS:
+            write_raw(target - timedelta(days=i), "VAAH", direction, [FLIGHT] * 100)
+    for count in (10, 20):  # the count grew between downloads -> still being published
+        for direction in config.DIRECTIONS:
+            write_raw(target, "VAAH", direction, [FLIGHT] * count)
+        assert extract_flights.check_completeness([target], ["VAAH"], 0.5) == \
+            extract_flights.EXIT_INCOMPLETE

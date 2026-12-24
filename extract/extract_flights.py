@@ -236,20 +236,55 @@ def quarantine(day: date, airport: str) -> None:
             log.warning("Quarantined %s -> %s", path.name, dest.relative_to(path.parent.parent))
 
 
+def direction_counts(day: date, airport: str, folder: str = "") -> dict[str, int] | None:
+    """record_count per direction for an airport-day (in `_incomplete/` if folder is set)."""
+    counts = {}
+    for direction in config.DIRECTIONS:
+        path = raw_path(day, airport, direction)
+        path = path.parent / folder / path.name if folder else path
+        if not path.exists():
+            return None
+        counts[direction] = json.loads(path.read_text())["record_count"]
+    return counts
+
+
+def is_stable_low(day: date, airport: str) -> bool:
+    """True if the fresh download has exactly the same counts as the quarantined one.
+
+    The gate exists to catch a day that OpenSky is *still publishing*. If two downloads
+    taken an hour or more apart are identical, publishing has finished: the low number
+    is a real coverage gap (e.g. receivers offline), and retrying again cannot fix it."""
+    previous = direction_counts(day, airport, folder="_incomplete")
+    return previous is not None and previous == direction_counts(day, airport)
+
+
 def check_completeness(days: list[date], airports: list[str], min_ratio: float | None) -> int:
     if min_ratio is None:
         return EXIT_OK
-    problems = {d: f for d in days if (f := incomplete_airports(d, airports, min_ratio))}
+    problems: dict[date, dict[str, tuple[int, float]]] = {}
+    for day in days:
+        for airport, (current, baseline) in incomplete_airports(day, airports, min_ratio).items():
+            if is_stable_low(day, airport):
+                log.warning(
+                    "%s %s is low (%d vs recent median %.0f) but identical to the previous "
+                    "download, so OpenSky has finished publishing it. Accepting it as a "
+                    "coverage gap; mart_data_coverage will flag it.",
+                    day, airport, current, baseline,
+                )
+                for direction in config.DIRECTIONS:
+                    old = raw_path(day, airport, direction)
+                    (old.parent / "_incomplete" / old.name).unlink()
+                continue
+            problems.setdefault(day, {})[airport] = (current, baseline)
     for day, flagged in problems.items():
         for airport, (current, baseline) in flagged.items():
             log.error("%s %s looks incomplete: %d records vs recent median %.0f (< %.0f%%)",
                       day, airport, current, baseline, min_ratio * 100)
-    for day, flagged in problems.items():
-        for airport in flagged:
             quarantine(day, airport)
     if problems:
         log.error("Data may not be fully published yet. Suspicious files were moved to "
-                  "_incomplete/; re-running re-downloads only those airport-days.")
+                  "_incomplete/; re-running re-downloads only those airport-days. If the "
+                  "re-download is identical, it is accepted as a coverage gap.")
         return EXIT_INCOMPLETE
     log.info("Completeness check passed (threshold %.0f%% of recent median).", min_ratio * 100)
     return EXIT_OK
