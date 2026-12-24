@@ -16,6 +16,8 @@ vars:
   # Airport-days where more than this share of flights have an unknown other end
   # are flagged by the coverage warning test.
   coverage_warn_unknown_share: 0.6
+  # mart_data_coverage.is_low_volume: day below this share of the airport's 7-day median
+  low_volume_ratio: 0.5
 
 models:
   runwayiq:

@@ -36,18 +36,43 @@ joined as (
         coalesce(m.departures_unknown_destination, 0)           as departures_unknown_destination
     from requests r
     left join movements m using (airport_icao, flight_date)
+),
+
+scored as (
+    select
+        *,
+        arrivals + departures                                                  as total_movements,
+        round(arrivals_unknown_origin / nullif(arrivals, 0), 4)                as pct_arrivals_unknown_origin,
+        round(departures_unknown_destination / nullif(departures, 0), 4)       as pct_departures_unknown_destination,
+        round((arrivals_unknown_origin + departures_unknown_destination)
+              / nullif(arrivals + departures, 0), 4)                           as pct_unknown_other_end,
+        coalesce(
+            (arrivals_unknown_origin + departures_unknown_destination)
+                / nullif(arrivals + departures, 0) > {{ var('coverage_warn_unknown_share') }},
+            true
+        )                                                                      as is_low_coverage
+    from joined
+),
+
+-- Volume check: the day's movements vs the same airport's median over the previous 7 days.
+-- Catches coverage gaps that unknown-share can't see, e.g. local receivers being offline
+-- (Ahmedabad on 2026-12-23 returned ~100 flights against a usual ~280).
+with_baseline as (
+    select
+        *,
+        median(total_movements) over w7    as recent_median_movements,
+        count(*) over w7                   as baseline_days
+    from scored
+    window w7 as (partition by airport_icao order by flight_date
+                  rows between 7 preceding and 1 preceding)
 )
 
 select
-    *,
-    arrivals + departures                                                  as total_movements,
-    round(arrivals_unknown_origin / nullif(arrivals, 0), 4)                as pct_arrivals_unknown_origin,
-    round(departures_unknown_destination / nullif(departures, 0), 4)       as pct_departures_unknown_destination,
-    round((arrivals_unknown_origin + departures_unknown_destination)
-          / nullif(arrivals + departures, 0), 4)                           as pct_unknown_other_end,
-    coalesce(
-        (arrivals_unknown_origin + departures_unknown_destination)
-            / nullif(arrivals + departures, 0) > {{ var('coverage_warn_unknown_share') }},
-        true
-    )                                                                      as is_low_coverage
-from joined
+    * exclude (baseline_days),
+    case when baseline_days >= 3
+         then round(total_movements / nullif(recent_median_movements, 0), 4)
+    end                                                                    as volume_vs_recent_median,
+    coalesce(baseline_days >= 3
+             and total_movements < {{ var('low_volume_ratio') }} * recent_median_movements,
+             false)                                                        as is_low_volume
+from with_baseline
