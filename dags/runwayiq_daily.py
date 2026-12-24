@@ -1,4 +1,4 @@
-"""RunwayIQ daily ELT: extract -> load -> dbt run -> dbt test, one UTC day per DAG run.
+"""RunwayIQ daily ELT: extract -> load -> dbt run -> dbt test -> publish, one UTC day per run.
 
 Two virtual environments
 ------------------------
@@ -153,9 +153,19 @@ def runwayiq_daily() -> None:
         retries=0,  # a failing data test is a real problem, not a transient one
     )
 
-    # Sequential on purpose: every step after extract writes to the single DuckDB file,
+    # Copies the marts into data/dashboard.duckdb (atomic swap) for Streamlit. Runs only
+    # after dbt_test passes, so the dashboard never shows untested data. In the DuckDB pool
+    # because even a read-only open of the warehouse conflicts with a writer.
+    publish_dashboard = BashOperator(
+        task_id="publish_dashboard",
+        pool=DUCKDB_POOL,
+        bash_command=f"{MAIN_PYTHON} -m dashboard.export_marts",
+        cwd=str(PROJECT_ROOT),
+    )
+
+    # Sequential on purpose: every step after extract uses the single DuckDB file,
     # and DuckDB allows only one writer at a time.
-    extract() >> load_raw >> load_airports >> dbt_run >> dbt_test
+    extract() >> load_raw >> load_airports >> dbt_run >> dbt_test >> publish_dashboard
 
 
 runwayiq_daily()
