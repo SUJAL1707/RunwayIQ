@@ -69,8 +69,14 @@ Findings:
   as arrivals but never appear in routes.
 - **Daily numbers use UTC days** (the unit OpenSky is queried in), i.e. 05:30–05:30 IST.
   Busiest-hour analysis is in local time (IST).
-- Coverage is tracked inside the pipeline itself: a data-quality model reports the share of
-  flights with an unknown origin/destination per airport per day, and the dashboard shows it.
+- **Some airport-days are much lower than usual because receivers went offline.** Ahmedabad
+  returned only ~50 flights/day on 9–12 Dec 2026 and ~100 on 23 Dec, against a usual ~270.
+  Re-downloading gave identical numbers, so this is a gap in the source, not a pipeline bug.
+  Those days are kept but flagged, and they distort Ahmedabad's weekly averages.
+- Coverage is tracked inside the pipeline itself: `mart_data_coverage` reports, per airport
+  per day, the share of flights with an unknown origin/destination **and** the day's volume
+  compared with the airport's median of the 7 days on either side. The dashboard shows both
+  and warns about flagged days.
 
 ## API credit budget
 
@@ -126,7 +132,7 @@ of flights have an unknown origin/destination.
 ## Orchestration (Airflow, local, no Docker)
 
 DAG `runwayiq_daily` ([dags/runwayiq_daily.py](dags/runwayiq_daily.py)):
-`extract → load_raw → load_airports → dbt_run → dbt_test`, one UTC day per run.
+`extract → load_raw → load_airports → dbt_run → dbt_test → publish_dashboard`, one UTC day per run.
 
 - **Two virtual environments.** Airflow 3.4.1's official constraints pin `pathspec==1.1.1`, but
   dbt-core 1.12 needs `pathspec<1.1`, so pip cannot install both in one venv. Airflow lives in
@@ -137,7 +143,9 @@ DAG `runwayiq_daily` ([dags/runwayiq_daily.py](dags/runwayiq_daily.py)):
 - **Completeness gate:** the extract fails if any airport has < 50% of its recent median
   count (the day may be only partly published). That airport-day's files are moved to
   `_incomplete/`, and the retry, 1 hour later, re-downloads only those – retries never
-  re-download files that already passed.
+  re-download files that already passed. If the re-download is **identical** to the
+  quarantined one, OpenSky has finished publishing and the low count is a real coverage gap:
+  it is accepted (and flagged by `mart_data_coverage`) instead of retrying forever.
 - **Retries:** extract 3× (1 h apart), other steps 2× (5 min); `dbt_test` never retries — a
   failing data test is a real problem.
 - **Credit-aware backfills:** one day per DAG run, `max_active_runs=1`, and the extractor keeps
@@ -188,6 +196,28 @@ process holding the DuckDB lock. Re-run those days with `--reprocess-behavior fa
 
 `airflow standalone` uses SQLite, which allows one writer: if a CLI command reports
 `database is locked`, just run it again.
+
+## Dashboard (Streamlit)
+
+```bash
+streamlit run dashboard/app.py          # http://localhost:8501
+python -m dashboard.export_marts        # refresh the snapshot by hand (Airflow does this daily)
+```
+
+Filters for UTC days and airports, KPI tiles, and six tabs: **daily traffic**, **busiest
+routes** (domestic, both ends known; one-way or combined directions), **busiest hours** (IST
+heatmap + arrivals vs departures), **airline share** per airport, **weekly trends** (average
+movements per day, week over week) and **data coverage** (unknown-share heatmap + flagged
+airport-days). Every chart has a data table, and low-volume days trigger a warning banner.
+
+- **Reads a snapshot, not the warehouse.** DuckDB allows one writer, and while Airflow writes
+  to `runwayiq.duckdb` no other process can even open it read-only. So the DAG's last task
+  copies the mart tables into a small `data/dashboard.duckdb` (~2 MB) via a temp file and an
+  atomic rename. The dashboard opens it read-only per query and caches results; a new
+  snapshot is picked up automatically.
+- **Only tested data is shown.** `publish_dashboard` runs only after `dbt_test` passes.
+- **Colours** follow the entity (Delhi is always blue, IndiGo is always blue in the airline
+  view), were checked for colour-blind separation, and switch to their own dark-mode set.
 
 ## Setup
 

@@ -171,6 +171,22 @@ extract – which serialise those tasks across *all* runs, scheduled or backfill
 - Lesson: a laptop isn't a server. That's the argument for a scheduled cloud runner (e.g.
   GitHub Actions) for the "always-on" version.
 
+**Third real incident – a completeness gate that could never pass (good "design flaw" story):**
+- Symptom: the 24 Dec run (target 23 Dec) kept failing the completeness gate for Ahmedabad:
+  100 flights vs a usual ~280.
+- Investigation: the retry an hour later returned *exactly* the same 43 + 57 flights. Data
+  that is still being published grows; identical data means publishing has finished. Mumbai
+  was also ~30% low that day → most likely receivers in western India were offline.
+- Flaw: my gate assumed "low = not published yet", so one under-covered airport would block
+  the whole day (all 7 airports) forever.
+- Fix: if the re-download is identical to the quarantined copy, accept it as a coverage gap,
+  log a warning, and let `mart_data_coverage` flag it (new `is_low_volume` column). Two tests
+  cover "identical → accept" and "changed → keep retrying". The 4th attempt then passed.
+- Follow-up: the mart compares each day with the median of the 7 days *on both sides*. That
+  also flagged Ahmedabad 9–12 Dec (~50/day), which the backwards-only check couldn't see
+  because they were the first days of history. Lesson: a live gate can only look back; a
+  retrospective quality model can look both ways.
+
 **Other gotchas:**
 - New DAGs start **paused**; backfill runs stay queued until unpaused.
 - `airflow standalone` uses SQLite (single writer) → occasional `database is locked` from the CLI;
@@ -186,3 +202,45 @@ extract – which serialise those tasks across *all* runs, scheduled or backfill
   (S3/ADLS) for raw files, and a warehouse that supports concurrent writers.
 - *"What happens if OpenSky is down?"* – the extract task retries (3× with 1 h delay); if all
   fail, the run fails, nothing downstream runs, and the day can be re-run later idempotently.
+
+---
+
+## Phase 5 – Streamlit dashboard
+
+**What it shows:** KPI tiles + tabs for daily traffic, busiest routes, busiest hours (IST),
+airline share, weekly trends and data coverage, with filters for days and airports. A banner
+warns when the selected range contains low-volume (receiver-gap) days.
+
+**The key design decision – serving layer separate from the warehouse:**
+- DuckDB is single-writer, and while a process writes, *no other process can open the file*,
+  not even read-only. A dashboard holding the warehouse open would break Airflow's loads.
+- So the DAG's last task (`publish_dashboard`) copies the marts into a small snapshot file:
+  write to a temp file → `os.replace` (atomic rename) → readers see the old or the new
+  version, never half of one. It's the same idea as "publishing" a dataset to a serving layer.
+- It runs only after `dbt_test` passes, so the dashboard never shows untested data.
+- The dashboard opens the snapshot read-only per query and caches results in memory; the cache
+  key includes the file's modification time, so a new snapshot shows up automatically.
+- Bonus: the snapshot is ~2 MB, so it could be shipped to a hosted dashboard later.
+
+**Chart choices (be ready to justify):**
+- Lines for change over time, horizontal bars for rankings (long route labels read well),
+  heatmaps for hour × airport, 100% stacked bars for share.
+- Colour follows the entity, not its rank: Delhi is always the same colour whatever is
+  filtered. Palette checked for colour-blind separation; dark mode has its own values.
+- Every chart has a data table (accessibility and exact numbers).
+- Honest framing: captions say counts undercount real traffic, routes use only flights with
+  both ends known, and weeks with receiver gaps are called out.
+
+**Testing a UI:** Streamlit's `AppTest` runs the whole app headless in pytest and fails on any
+exception; the export has its own unit tests (copies marts, trims the 86k-row airport table to
+the ~420 airports used, swaps atomically).
+
+**Gotcha:** setting a custom colour in `.streamlit/config.toml` creates a fixed light theme and
+turns off automatic dark mode – the page stayed light while the charts switched to dark colours.
+
+**Likely questions:**
+- *"Why not query the warehouse directly?"* – single-writer lock; separating serving from
+  processing is also what you'd do in production (e.g. a BI extract or a read replica).
+- *"How would it scale?"* – the snapshot only holds aggregates, so its size grows with
+  days × airports, not with flights. For many users: host it (Streamlit Community Cloud) or
+  move the marts to a warehouse that supports concurrent readers and writers.
