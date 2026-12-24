@@ -1,0 +1,15 @@
+{
+  "source": "OpenSky Network (https://opensky-network.org) and OurAirports",
+  "exported_at": "2026-12-24T16:12:21+00:00",
+  "first_day": "2026-12-09",
+  "last_day": "2026-12-23",
+  "tables": {
+    "mart_daily_airport_traffic": 105,
+    "mart_routes_daily": 9896,
+    "mart_hourly_movements": 4825,
+    "mart_airline_share_daily": 3921,
+    "mart_weekly_trends": 21,
+    "mart_data_coverage": 105,
+    "dim_airports": 424
+  }
+}
