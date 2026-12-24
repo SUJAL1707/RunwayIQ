@@ -16,7 +16,7 @@ Exit codes: 0 ok, 1 error, 2 stopped to protect API credits, 3 data looks incomp
 Usage:
     python -m extract.extract_flights --date 2026-12-20
     python -m extract.extract_flights --start 2026-12-01 --end 2026-12-20
-    python -m extract.extract_flights --date 2026-12-20 --min-completeness 0.5 --force
+    python -m extract.extract_flights --date 2026-12-20 --min-completeness 0.5
 """
 
 from __future__ import annotations
@@ -224,6 +224,18 @@ def extract(
     return check_completeness(days, airports, min_completeness)
 
 
+def quarantine(day: date, airport: str) -> None:
+    """Move an airport-day's raw files aside (kept as evidence). The loader only reads
+    date=*/*.json, so they are no longer loaded, and plan_tasks will re-download them."""
+    for direction in config.DIRECTIONS:
+        path = raw_path(day, airport, direction)
+        if path.exists():
+            dest = path.parent / "_incomplete" / path.name
+            dest.parent.mkdir(exist_ok=True)
+            os.replace(path, dest)
+            log.warning("Quarantined %s -> %s", path.name, dest.relative_to(path.parent.parent))
+
+
 def check_completeness(days: list[date], airports: list[str], min_ratio: float | None) -> int:
     if min_ratio is None:
         return EXIT_OK
@@ -232,8 +244,12 @@ def check_completeness(days: list[date], airports: list[str], min_ratio: float |
         for airport, (current, baseline) in flagged.items():
             log.error("%s %s looks incomplete: %d records vs recent median %.0f (< %.0f%%)",
                       day, airport, current, baseline, min_ratio * 100)
+    for day, flagged in problems.items():
+        for airport in flagged:
+            quarantine(day, airport)
     if problems:
-        log.error("Data may not be fully published yet – retry later with --force.")
+        log.error("Data may not be fully published yet. Suspicious files were moved to "
+                  "_incomplete/; re-running re-downloads only those airport-days.")
         return EXIT_INCOMPLETE
     log.info("Completeness check passed (threshold %.0f%% of recent median).", min_ratio * 100)
     return EXIT_OK

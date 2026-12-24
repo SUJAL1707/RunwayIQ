@@ -220,3 +220,31 @@ def test_429_sets_blocked_until(tmp_path: Path) -> None:
     assert later.blocked_until is not None
     with pytest.raises(CreditBudgetExhausted):
         later.check_budget()
+
+
+def test_incomplete_files_are_quarantined_and_replanned(data_dir: Path) -> None:
+    target = date(2026, 12, 20)
+    for i in range(1, 4):
+        for direction in config.DIRECTIONS:
+            write_raw(target - timedelta(days=i), "VIDP", direction, [FLIGHT] * 100)
+    for direction in config.DIRECTIONS:
+        write_raw(target, "VIDP", direction, [FLIGHT] * 10)
+    assert extract_flights.check_completeness([target], ["VIDP"], 0.5) == \
+        extract_flights.EXIT_INCOMPLETE
+    arrival = extract_flights.raw_path(target, "VIDP", "arrival")
+    assert not arrival.exists()
+    assert (arrival.parent / "_incomplete" / arrival.name).exists()
+    # Without --force, the next attempt re-downloads exactly the quarantined files.
+    assert len(extract_flights.plan_tasks([target], ["VIDP"], force=False)) == 2
+
+
+def test_token_network_error_becomes_opensky_error() -> None:
+    import requests as rq
+
+    class DownSession(FakeSession):
+        def post(self, *args, **kwargs):
+            raise rq.ConnectionError("network down")
+
+    client = OpenSkyClient("id", "s", _session=DownSession([]))  # type: ignore[arg-type]
+    with pytest.raises(OpenSkyError, match="Token request failed"):
+        client.get_flights("arrival", "VIDP", 0, 1)
