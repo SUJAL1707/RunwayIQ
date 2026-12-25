@@ -10,8 +10,9 @@ Personal prep notes: what I built, why, and how to explain it. Updated at the en
 > It pulls daily arrivals and departures from the OpenSky Network API, lands the raw JSON,
 > loads it into DuckDB, and models it with dbt into marts for daily traffic, busiest routes,
 > busiest hours, airline share, week-over-week trends and data coverage. Airflow orchestrates it
-> daily with retries, a completeness check and credit-aware backfills. Everything is free and
-> runs locally on a laptop."
+> daily with retries, a completeness check and credit-aware backfills, and the results are on a
+> public Streamlit dashboard. Everything is free: the pipeline runs on my laptop and the
+> dashboard on Streamlit Community Cloud."
 
 ---
 
@@ -270,3 +271,43 @@ turns off automatic dark mode – the page stayed light while the charts switche
 - *"How would it scale?"* – the snapshot only holds aggregates, so its size grows with
   days × airports, not with flights. For many users: host it (Streamlit Community Cloud) or
   move the marts to a warehouse that supports concurrent readers and writers.
+
+---
+
+## Phase 6 – README & presenting the project
+
+**Live demo:** https://runwayiq.streamlit.app/ (open it at the start of an interview, or
+share it before one).
+
+**How the README is ordered (recruiters skim for ~30 seconds):** a one-line summary, the live
+link, a screenshot and the architecture diagram come first. Then a short "at a glance" list
+with real numbers, then the screenshots. Setup, commands and limitations come further down for
+engineers who want the detail. The architecture diagram is Mermaid, so GitHub renders it from
+text: there is no image to keep up to date, and it shows in diffs.
+
+**Resume bullet points (pick 2–3):**
+- Built a daily batch ELT pipeline (Python, DuckDB, dbt, Airflow) that ingests OpenSky flight
+  data for 7 Indian airports. Idempotent loads and credit-aware backfills keep it within a
+  4,000-credit/day API limit.
+- Modelled ~60,000 airport movements into 9 dbt marts (staging → intermediate → marts) with
+  48 data tests, a unit test and a reconciliation test that matches warehouse movements to
+  API record counts.
+- Designed data-quality controls: a completeness gate that quarantines partly published days
+  and tells late data apart from real receiver outages, plus a coverage mart shown on the
+  dashboard.
+- Shipped a public Streamlit dashboard (runwayiq.streamlit.app) that reads a 121 KB Parquet
+  export of the marts, which separates serving from DuckDB's single-writer warehouse. The
+  hosting cost is zero.
+
+**"Walk me through your project" in 2 minutes:** problem (Indian airport traffic from free
+crowd-sourced data) → the Phase 0 check that dropped Pune and Hyderabad → architecture
+(diagram) → one hard problem: low counts that could mean late data *or* a receiver outage,
+solved by comparing a re-download with the first download → the result (the live dashboard,
+plus tests that run on every build).
+
+**What I'd do next (good answer to "how would you improve it?"):**
+- Run the schedule somewhere that's always on (a free GitHub Actions cron or a small VM) so
+  the laptop doesn't need to be awake, and push the snapshot automatically.
+- Add alerting (email or Slack) when the completeness gate or a dbt warning fires.
+- Move the marts to a warehouse that allows concurrent readers if many users need live data.
+- Use incremental dbt models once the history grows (today, full rebuilds take seconds).
