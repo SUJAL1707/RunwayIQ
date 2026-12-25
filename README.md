@@ -5,7 +5,7 @@ for 7 major Indian airports. Built on free tools only: Python, DuckDB, dbt, Airf
 
 **▶ Live dashboard: [runwayiq.streamlit.app](https://runwayiq.streamlit.app/)**
 
-![RunwayIQ dashboard – daily traffic](docs/images/dashboard-daily-traffic.png)
+![RunwayIQ dashboard: daily movements per airport, 10–23 Dec 2026](docs/images/dashboard-daily-traffic.png)
 
 ## Architecture
 
@@ -46,11 +46,9 @@ flowchart LR
 
 ## Screenshots
 
-| Daily traffic | Busiest routes |
+| Overview: KPIs, attribution and low-volume warning | Busiest hours (IST heatmap) |
 |---|---|
-| ![Daily traffic](docs/images/dashboard-daily-traffic.png) | ![Busiest routes](docs/images/dashboard-routes.png) |
-| **Data coverage** | **Airflow DAG** |
-| ![Data coverage](docs/images/dashboard-coverage.png) | ![Airflow DAG](docs/images/airflow-dag.png) |
+| ![Dashboard overview with KPI tiles and data-quality warning](docs/images/dashboard-overview.png) | ![Average movements per hour heatmap](docs/images/dashboard-busiest-hours.png) |
 
 ---
 
