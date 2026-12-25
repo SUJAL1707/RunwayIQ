@@ -1,22 +1,80 @@
 # RunwayIQ
 
-A batch ELT pipeline for flight traffic at major Indian airports, built entirely on free tools.
+**A daily batch ELT pipeline that turns OpenSky's crowd-sourced flight data into traffic insights
+for 7 major Indian airports. Built on free tools only: Python, DuckDB, dbt, Airflow and Streamlit.**
 
-> 🚧 Work in progress. Architecture diagram, setup steps and screenshots are coming in later phases.
+**▶ Live dashboard: [runwayiq.streamlit.app](https://runwayiq.streamlit.app/)**
 
-## What it does
+![RunwayIQ dashboard – daily traffic](docs/images/dashboard-daily-traffic.png)
 
-Pulls daily arrivals and departures from the [OpenSky Network](https://opensky-network.org) API,
-lands the raw JSON, loads it into DuckDB, and transforms it with dbt into marts that answer:
+## Architecture
 
-- Daily arrivals / departures per airport
+```mermaid
+flowchart LR
+    API["OpenSky Network API<br/>arrivals + departures"]
+    OA["OurAirports CSV<br/>airport reference"]
+
+    subgraph local["Airflow DAG · daily at 10:00 UTC · runs locally"]
+        direction LR
+        E["extract<br/>Python, credit-aware"] --> R["Raw JSON<br/>1 file per day · airport · direction"]
+        R --> L["load_raw<br/>delete + insert per slice"]
+        L --> W[("DuckDB<br/>warehouse")]
+        W <--> T["dbt run + dbt test<br/>staging → intermediate → marts"]
+        T --> X["publish_dashboard<br/>export marts only"]
+    end
+
+    API --> E
+    OA --> W
+    X --> P["Parquet snapshot<br/>~121 KB, committed to git"]
+    P -->|git push| S["Streamlit Community Cloud<br/>runwayiq.streamlit.app"]
+```
+
+## At a glance
+
+- **7 airports, 15 UTC days (9–23 Dec 2026), ~60,000 airport movements** in the current snapshot.
+- **Idempotent end to end:** atomic raw files and delete-and-insert loads, so any day can be
+  re-run without creating duplicates.
+- **48 dbt data tests + 1 unit test.** These include a grain test on every mart and a
+  reconciliation test that checks the warehouse movements match the API record counts.
+- **Data quality is a feature, not a footnote.** A completeness gate stops the pipeline from
+  loading half-published days. A coverage mart flags receiver outages, and the dashboard shows
+  those flags.
+- **Respects the API's limits:** 4,000 credits/day; backfills track the remaining balance and stop
+  before running out.
+- **Free and local:** no Docker, no paid cloud. The hosted dashboard reads a small Parquet
+  export, never the warehouse.
+
+## Screenshots
+
+| Daily traffic | Busiest routes |
+|---|---|
+| ![Daily traffic](docs/images/dashboard-daily-traffic.png) | ![Busiest routes](docs/images/dashboard-routes.png) |
+| **Data coverage** | **Airflow DAG** |
+| ![Data coverage](docs/images/dashboard-coverage.png) | ![Airflow DAG](docs/images/airflow-dag.png) |
+
+---
+
+## Contents
+
+- [What it answers](#what-it-answers)
+- [Stack](#stack)
+- [Key design decisions](#key-design-decisions)
+- [Setup](#setup)
+- [Running the pipeline](#running-the-pipeline)
+- [Data coverage & limitations](#data-coverage--limitations)
+- [Project structure](#project-structure)
+- [What I learned](#what-i-learned)
+
+## What it answers
+
+- Daily arrivals and departures per airport
 - Busiest routes between Indian airports
-- Busiest hours of the day
-- Airline share (by callsign prefix)
+- Busiest hours of the day (IST)
+- Airline share (from the callsign prefix)
 - Week-over-week trends
-- Data coverage per airport per day (how complete the data is)
+- How complete the data is, per airport per day
 
-**Airports tracked:** Delhi (VIDP), Mumbai (VABB), Bengaluru (VOBL), Chennai (VOMM), Kolkata (VECC),
+**Airports:** Delhi (VIDP), Mumbai (VABB), Bengaluru (VOBL), Chennai (VOMM), Kolkata (VECC),
 Ahmedabad (VAAH), Kochi (VOCI).
 
 ## Stack
@@ -26,94 +84,71 @@ Ahmedabad (VAAH), Kochi (VOCI).
 | Source | OpenSky Network REST API (OAuth2 client credentials) |
 | Reference data | OurAirports airports CSV |
 | Storage | DuckDB |
-| Transform | dbt-core + dbt-duckdb |
-| Orchestration | Apache Airflow (local, `airflow standalone`) |
-| Dashboard | Streamlit |
+| Transform | dbt-core + dbt-duckdb, dbt_utils |
+| Orchestration | Apache Airflow 3 (local, `airflow standalone`) |
+| Dashboard | Streamlit + Plotly, hosted on Streamlit Community Cloud |
+| Quality | pytest (unit tests and a headless dashboard test), dbt tests, ruff |
 
-## Project structure
+## Key design decisions
 
-```
-extract/       Python extraction + loading (OpenSky -> raw JSON -> DuckDB)
-dbt_project/   dbt models: staging -> intermediate -> marts, tests, docs
-dags/          Airflow DAG
-dashboard/     Streamlit app
-tests/         pytest unit tests
-scripts/       One-off utilities (e.g. the Phase 0 data-coverage check)
-data/          Local raw JSON + DuckDB file (gitignored)
-```
+| Decision | Why |
+|---|---|
+| **Checked the data before building** | A 3-day coverage check showed that OpenSky barely covers Pune and Hyderabad, so they were swapped for Ahmedabad and Kochi before any pipeline code was written. |
+| **ELT: keep raw JSON, transform in dbt** | The raw files are the source of truth, so every model can be rebuilt from them without spending API credits again. |
+| **Idempotent loads** | The loader deletes and re-inserts each (day, airport, direction) slice in one transaction. Retries and backfills never create duplicates. |
+| **Deduplicate in dbt, not in raw** | A Delhi→Mumbai flight appears in Delhi's departures *and* Mumbai's arrivals. Raw keeps both rows; staging builds one row per flight. |
+| **Schedule chosen by measurement** | OpenSky publishes in a nightly batch. Its data was stable 8 h after midnight UTC, so the DAG runs at 10:00 UTC for the previous day. |
+| **Completeness gate** | A day with less than 50% of an airport's usual volume is quarantined and retried. If an identical re-download comes back, the day is accepted and flagged as a real coverage gap. |
+| **Two virtual environments** | Airflow's constraints file and dbt-core need different versions of `pathspec`. Airflow has its own venv and runs dbt and the extractor as subprocesses. |
+| **Serving layer separate from the warehouse** | DuckDB has one writer and locks out all other processes. The dashboard therefore reads a Parquet export of the aggregated marts, and only after `dbt test` passes. |
 
-## Data coverage & limitations
+## Setup
 
-OpenSky is a crowd-sourced network: volunteers run ADS-B receivers that pick up signals
-broadcast by aircraft. A flight is only assigned to an airport if a receiver hears the aircraft
-near that airport, so coverage depends on where receivers happen to be. Before building
-anything, a data check (`scripts/phase0_data_check.py`) was run over 3 days (18–20 Dec 2026).
-Findings:
-
-- **Pune (VAPO) and Hyderabad (VOHS) are effectively not covered.** OpenSky returned about
-  5 flights/day for Pune and none for Hyderabad. Pune and Hyderabad also never appeared as the
-  origin of flights arriving in Delhi. Both airports were dropped from the pipeline and
-  replaced by Ahmedabad (VAAH, ~256 flights/day) and Kochi (VOCI, ~191 flights/day), which a
-  follow-up check showed are well covered.
-- **Mumbai (VABB) is only partially covered.** OpenSky returned about 620 flights/day, which is
-  roughly 65% of Mumbai's typical traffic (by approximate public estimates). Mumbai is kept,
-  but its absolute numbers undercount and are best used for trends, not totals.
-- **Busiest-routes analysis only uses flights where both ends are known.** Across all records,
-  about 70% of flights have both an estimated origin and destination airport. The rest have
-  one end unknown (usually because the other airport has poor receiver coverage), so route
-  rankings are based on that ~70% subset.
-- **Coverage differs a lot by airport.** In the first days of data, the share of flights with an
-  unknown other end ranged from ~16% (Kochi) to ~40% (Delhi). Delhi's numbers are high in
-  absolute terms, but a large part of its flights come from or go to poorly covered airports.
-- **A few arrivals have no take-off time.** OpenSky only heard them on approach, so they count
-  as arrivals but never appear in routes.
-- **Daily numbers use UTC days** (the unit OpenSky is queried in), i.e. 05:30–05:30 IST.
-  Busiest-hour analysis is in local time (IST).
-- **Some airport-days are much lower than usual because receivers went offline.** Ahmedabad
-  returned only ~50 flights/day on 9–12 Dec 2026 and ~100 on 23 Dec, against a usual ~270.
-  Re-downloading gave identical numbers, so this is a gap in the source, not a pipeline bug.
-  Those days are kept but flagged, and they distort Ahmedabad's weekly averages.
-- Coverage is tracked inside the pipeline itself: `mart_data_coverage` reports, per airport
-  per day, the share of flights with an unknown origin/destination **and** the day's volume
-  compared with the airport's median of the 7 days on either side. The dashboard shows both
-  and warns about flagged days.
-
-## API credit budget
-
-OpenSky gives registered users 4,000 API credits per day; each airport-day request on the
-flights endpoints costs 30 credits. The daily run (7 airports × arrivals + departures = 14 calls)
-uses 420 credits. Backfills are throttled and read the `X-Rate-Limit-Remaining` header
-after every call, stopping before the daily limit is reached.
-
-## Extract & load
+**You need:** macOS or Linux, Python 3.12, and a free [OpenSky](https://opensky-network.org)
+account with an API client (Account → API Client).
 
 ```bash
-# 1. Extract: one raw JSON file per (UTC day, airport, direction)
-python -m extract.extract_flights --date 2026-12-20
-python -m extract.extract_flights --start 2026-12-01 --end 2026-12-20   # backfill
+git clone https://github.com/SUJAL1707/RunwayIQ.git && cd RunwayIQ
 
-# 2. Load raw JSON into DuckDB (raw.opensky_flights, raw.opensky_requests)
-python -m extract.load_raw --date 2026-12-20      # or --start/--end, or --all
+python3.12 -m venv .venv
+.venv/bin/pip install -r requirements.txt
 
-# 3. Load the OurAirports reference table (raw.ourairports_airports)
-python -m extract.load_airports                    # --refresh to re-download
+cp .env.example .env          # add OPENSKY_CLIENT_ID and OPENSKY_CLIENT_SECRET
+.venv/bin/pytest -q           # check the install
 ```
 
-- **Idempotent:** raw files are overwritten atomically; the loader deletes and re-inserts each
-  (day, airport, direction) slice in one transaction. Re-running a day never duplicates rows.
-- **Credit-aware:** the extractor prints the planned credit cost up front, logs remaining credits
-  after every call, and stops before dropping below a safety buffer (exit code 2). Existing files
-  are skipped, so re-running an interrupted backfill the next day resumes where it stopped.
-- **Raw contains each flight up to twice:** a Delhi→Mumbai flight appears in Delhi's departures
-  *and* Mumbai's arrivals. Raw keeps both on purpose; dbt staging deduplicates.
+`.env` is gitignored, and credentials are read only from there.
 
-## Transform (dbt)
+**Just want to see the dashboard?** You don't need credentials: the repo includes the
+snapshot. Run `.venv/bin/streamlit run dashboard/app.py`.
+
+## Running the pipeline
+
+### 1. Extract & load
+
+```bash
+# One raw JSON file per (UTC day, airport, direction); files already on disk are skipped
+.venv/bin/python -m extract.extract_flights --date 2026-12-20
+.venv/bin/python -m extract.extract_flights --start 2026-12-01 --end 2026-12-20   # backfill
+
+.venv/bin/python -m extract.load_raw --date 2026-12-20     # or --start/--end, or --all
+.venv/bin/python -m extract.load_airports                   # OurAirports reference table
+```
+
+- **Credit budget:** each airport-day call costs 30 of the 4,000 daily credits, so a full day
+  (7 airports × arrivals + departures) costs 420. The extractor prints the planned cost first
+  and logs the remaining balance after every call. It stops (exit code 2) before going below
+  a safety buffer. Re-running an interrupted backfill the next day resumes where it stopped.
+- **End date clamp:** if a range runs into today, the extractor clamps it to yesterday (UTC),
+  because today's data isn't published yet, and logs that it did so.
+
+### 2. Transform (dbt)
 
 ```bash
 cd dbt_project
-dbt deps                 # install dbt_utils (first time only)
-dbt build                # seed + run models + run all tests, in dependency order
-dbt docs generate && dbt docs serve   # browse lineage + column docs at localhost:8080
+../.venv/bin/dbt deps        # first time only (dbt_utils)
+../.venv/bin/dbt build       # seed + models + tests, in dependency order
+../.venv/bin/dbt docs generate && ../.venv/bin/dbt docs serve   # lineage graph
 ```
 
 | Layer | Models | Materialization |
@@ -123,128 +158,144 @@ dbt docs generate && dbt docs serve   # browse lineage + column docs at localhos
 | Marts | `dim_airports`, `fct_flights`, `fct_airport_movements`, `mart_daily_airport_traffic`, `mart_routes_daily`, `mart_hourly_movements`, `mart_airline_share_daily`, `mart_weekly_trends`, `mart_data_coverage` | table |
 | Seed | `airline_prefixes` (ICAO callsign prefix → airline name) | table |
 
-Tests include uniqueness of every mart grain, accepted ranges for percentages and hours,
-relationships to the airport dimension, a **dbt unit test** for callsign → airline parsing,
-a **reconciliation test** (movements in the warehouse = records returned by the API, per call),
-source freshness, and a **warning-level coverage monitor** for airport-days where more than 60%
-of flights have an unknown origin/destination.
+The tests cover:
+- the grain of every mart (no duplicate rows)
+- accepted ranges for percentages and hours
+- relationships to the airport dimension
+- a **unit test** for parsing airline callsigns
+- a **reconciliation test**: warehouse movements = records returned by the API, per call
+- source freshness
+- **warning-level monitors** for airport-days with poor coverage or unusually low volume
 
-## Orchestration (Airflow, local, no Docker)
+### 3. Orchestrate (Airflow, local, no Docker)
 
-DAG `runwayiq_daily` ([dags/runwayiq_daily.py](dags/runwayiq_daily.py)):
-`extract → load_raw → load_airports → dbt_run → dbt_test → publish_dashboard`, one UTC day per run.
-
-- **Two virtual environments.** Airflow 3.4.1's official constraints pin `pathspec==1.1.1`, but
-  dbt-core 1.12 needs `pathspec<1.1`, so pip cannot install both in one venv. Airflow lives in
-  `.venv-airflow`; the DAG runs the extractor and dbt from the main `.venv` as subprocesses.
-- **Schedule:** daily at 10:00 UTC (15:30 IST) for the previous UTC day. OpenSky publishes
-  flights in a nightly batch; in our measurements a day's data was already stable 8 hours after
-  midnight UTC, so 10:00 leaves margin.
-- **Completeness gate:** the extract fails if any airport has < 50% of its recent median
-  count (the day may be only partly published). That airport-day's files are moved to
-  `_incomplete/`, and the retry, 1 hour later, re-downloads only those – retries never
-  re-download files that already passed. If the re-download is **identical** to the
-  quarantined one, OpenSky has finished publishing and the low count is a real coverage gap:
-  it is accepted (and flagged by `mart_data_coverage`) instead of retrying forever.
-- **Retries:** extract 3× (1 h apart), other steps 2× (5 min); `dbt_test` never retries — a
-  failing data test is a real problem.
-- **Credit-aware backfills:** one day per DAG run, `max_active_runs=1`, and the extractor keeps
-  the last known credit balance in `data/state/opensky_credits.json`. If credits are too low the
-  extract task fails *without retrying* and later runs stop before making any API call.
-- **Pools:** `opensky_api` (1 slot) for the extract and `duckdb_writer` (1 slot) for every task
-  that writes to DuckDB. They serialise those tasks across *all* runs – `max_active_runs` alone
-  does not stop a backfill run overlapping a scheduled run. `scripts/airflow_start.sh` creates them.
-
-### Start / stop
+DAG `runwayiq_daily` ([dags/runwayiq_daily.py](dags/runwayiq_daily.py)) processes one UTC day
+per run:
+`extract → load_raw → load_airports → dbt_run → dbt_test → publish_dashboard`
 
 ```bash
-scripts/install_airflow.sh        # one-time: creates .venv-airflow with the constraints file
-
-# Option A – background (recommended)
-scripts/airflow_start.sh          # UI at http://localhost:8080
+scripts/install_airflow.sh    # one-time: .venv-airflow, using Airflow's constraints file
+scripts/airflow_start.sh      # UI at http://localhost:8080 (user admin, password in
+                              # airflow_home/simple_auth_manager_passwords.json.generated)
 scripts/airflow_stop.sh
-
-# Option B – foreground in a terminal (Ctrl+C to stop)
-source scripts/airflow_env.sh && airflow standalone
 ```
 
-The login is `admin`; the generated password is in
-`airflow_home/simple_auth_manager_passwords.json.generated`. New DAGs start **paused** – unpause
-`runwayiq_daily` in the UI (or `airflow dags unpause runwayiq_daily`), otherwise neither the
-schedule nor backfills will run.
-
-### Backfill past days
+- **Retries:** extract retries 3 times, 1 hour apart; the other steps retry twice, 5 minutes
+  apart. `dbt_test` never retries, because a failing data test is a real problem.
+- **Credit-aware backfills:** one day per run and `max_active_runs=1`. When credits are low,
+  the extract fails *without retrying*.
+- **Pools:** `opensky_api` and `duckdb_writer`, 1 slot each. They keep API calls and DuckDB
+  writes in sequence across *all* runs, so a backfill can't collide with the scheduled run.
+- New DAGs start **paused**; unpause `runwayiq_daily` first.
 
 ```bash
+# Backfill UTC days 2026-12-01 .. 2026-12-14. Each run processes the day BEFORE its 10:00 tick,
+# and the --to-date tick is excluded.
 source scripts/airflow_env.sh
-# A backfill creates one run per 10:00 UTC tick between --from-date 00:00 and --to-date 00:00
-# (so the to-date's own tick is excluded), and each run processes the day BEFORE its tick.
-# This processes UTC days 2026-12-01 .. 2026-12-14:
 airflow backfill create --dag-id runwayiq_daily \
     --from-date 2026-12-02 --to-date 2026-12-16 --max-active-runs 1
-# Days that stopped on credits: re-run the next day
-airflow backfill create --dag-id runwayiq_daily \
-    --from-date 2026-12-02 --to-date 2026-12-16 --reprocess-behavior failed
+# Re-run days that failed (e.g. stopped on credits):  add --reprocess-behavior failed
 ```
 
-One airport-day costs 30 credits, so a full day (7 airports) costs 420 credits, and ~8 days fit
-in one day's 4,000-credit budget. Days already on disk cost nothing.
-**Keep the Mac awake while Airflow runs.** `airflow_start.sh` wraps Airflow in `caffeinate -i`,
-which prevents idle sleep but *not* lid-closed sleep. If the laptop sleeps mid-run, Airflow's
-task tokens expire, tasks are marked failed, and the next attempt can collide with a still-alive
-process holding the DuckDB lock. Re-run those days with `--reprocess-behavior failed`.
+**Running Airflow on a laptop:**
+- **Sleep:** `airflow_start.sh` uses `caffeinate -i` to keep the Mac awake. This doesn't help
+  when the lid is closed, and sleeping mid-run fails the running tasks.
+- **`database is locked`:** Airflow's SQLite metadata DB allows one writer. If a CLI command
+  reports this error, run it again.
 
-`airflow standalone` uses SQLite, which allows one writer: if a CLI command reports
-`database is locked`, just run it again.
-
-## Dashboard (Streamlit)
+### 4. Dashboard
 
 ```bash
-streamlit run dashboard/app.py          # http://localhost:8501
-python -m dashboard.export_marts        # refresh the snapshot by hand (Airflow does this daily)
+.venv/bin/streamlit run dashboard/app.py         # http://localhost:8501
+.venv/bin/python -m dashboard.export_marts       # refresh the snapshot by hand (Airflow does it daily)
 ```
 
-Filters for UTC days and airports, KPI tiles, and six tabs: **daily traffic**, **busiest
-routes** (domestic, both ends known; one-way or combined directions), **busiest hours** (IST
-heatmap + arrivals vs departures), **airline share** per airport, **weekly trends** (average
-movements per day, week over week) and **data coverage** (unknown-share heatmap + flagged
-airport-days). Every chart has a data table, and low-volume days trigger a warning banner.
+The dashboard has KPI tiles, filters for days and airports, and six tabs: daily traffic,
+busiest routes, busiest hours, airline share, weekly trends and data coverage.
 
-- **Reads a snapshot, not the warehouse.** DuckDB allows one writer, and while Airflow writes
-  to `runwayiq.duckdb` no other process can even open it read-only. So the DAG's last task,
-  `publish_dashboard`, exports the aggregated marts (no raw or per-flight data) as Parquet to
-  `dashboard/data/` plus a `manifest.json` with the date range and row counts – **~121 KB in
-  total**. Files are staged in a temp folder and moved into place with the manifest last; the
-  dashboard caches on the manifest's timestamp, so a new snapshot is picked up automatically.
-- **Why Parquet, not a DuckDB file:** the same data is ~13x smaller (154 KB vs 2 MB), and the
-  snapshot is committed to git on every refresh. Rows are written in a fixed order, so an
-  unchanged re-export is byte-identical and creates no diff.
-- **The snapshot is the only data in git.** `.gitignore` ignores every `*.duckdb` and all of
-  `data/`, with an exception for `dashboard/data/*.parquet` and `manifest.json` only.
-- **Only tested data is shown.** `publish_dashboard` runs only after `dbt_test` passes.
-- **Attribution and date range** are shown at the top of the page (not only in the sidebar,
-  which starts collapsed on phones). The coverage tab explains the Pune/Hyderabad gap.
-- **Colours** follow the entity (Delhi is always blue, IndiGo is always blue in the airline
-  view), were checked for colour-blind separation, and switch to their own dark-mode set.
+- **Data tables:** every chart has one.
+- **Colours** stay fixed per airport and airline, have been checked for colour-blind
+  separation, and switch to a separate dark-mode set.
+- **Attribution and date range** are at the top of the page, which keeps them visible on
+  phones (the sidebar starts collapsed there).
 
-### Deploy to Streamlit Community Cloud (free)
+**What gets published:** the `publish_dashboard` task exports only the aggregated marts:
+- Parquet files plus a `manifest.json` in `dashboard/data/`, about 121 KB in total
+- no raw or per-flight data
 
-1. Commit and push the snapshot: `git add dashboard/data && git commit -m "Refresh dashboard snapshot"`.
-2. On [share.streamlit.io](https://share.streamlit.io): **Create app** → repo `SUJAL1707/runwayiq`,
+Parquet was chosen over a DuckDB file because the same data takes 154 KB instead of 2 MB. Rows
+are written in a fixed order, so an unchanged re-export is byte-identical and creates no git
+diff. This snapshot is the only data committed to git: `.gitignore` excludes `data/` and every
+`*.duckdb` file.
+
+**Deploying to Streamlit Community Cloud (free):**
+1. Push the repo.
+2. On [share.streamlit.io](https://share.streamlit.io), create an app from `SUJAL1707/RunwayIQ`,
    branch `main`, main file `dashboard/app.py`, Python 3.12.
-3. Cloud installs `dashboard/requirements.txt` (Streamlit, pandas, Plotly – not dbt/Airflow).
-   No secrets are needed: the app only reads the committed snapshot.
+3. Cloud installs only `dashboard/requirements.txt` and needs no secrets.
 
-The hosted app shows the data as of the last pushed snapshot. Locally, Airflow refreshes the
-snapshot daily; push it to update the hosted app (Phase 6 can automate this with GitHub Actions).
+To update the live app, commit and push the refreshed `dashboard/data/`.
 
-## Setup
+## Data coverage & limitations
 
-> Full instructions coming in a later phase.
+OpenSky is crowd-sourced: volunteers run ADS-B receivers that pick up signals broadcast by
+aircraft. A flight is only linked to an airport if a receiver hears the aircraft near that
+airport, so coverage depends on where the receivers are. **All counts undercount real traffic,
+so they are best read as trends.**
 
-```bash
-python3.12 -m venv .venv
-source .venv/bin/activate
-pip install -r requirements.txt
-cp .env.example .env   # then add your OpenSky client id/secret
+- **Pune and Hyderabad are not covered.** In a 3-day check, OpenSky returned ~5 flights/day
+  for Pune and none for Hyderabad. They were replaced by Ahmedabad (~256/day) and Kochi
+  (~191/day).
+- **Mumbai is only partly covered.** It returned ~620 flights/day, very roughly 65% of its
+  usual traffic based on approximate public figures.
+- **Routes use only flights with both ends known**, which is about 70% of flights. The other
+  end is usually missing because that airport has poor receiver coverage.
+- **Coverage varies by airport.** The share of flights with an unknown other end ranges from
+  ~16% (Kochi) to ~40% (Delhi).
+- **Receiver outages:** Ahmedabad returned ~50 flights/day on 9–12 Dec and ~100 on 23 Dec,
+  against a usual ~270. Re-downloading gave identical numbers, so the gap is in the source. These
+  days are kept but flagged, and they pull Ahmedabad's weekly averages down.
+- **A few arrivals have no take-off time** because they were only heard on approach. They
+  count as arrivals but don't appear in routes.
+- **Time zones:** daily numbers use UTC days (the unit OpenSky is queried in), which run
+  05:30–05:30 IST. Busiest-hour analysis is in IST.
+
+`mart_data_coverage` measures this inside the pipeline, per airport per day:
+- the share of flights with an unknown origin or destination
+- the day's volume compared with that airport's median for the surrounding days
+
+## Project structure
+
 ```
+extract/       Extraction + loading (OpenSky -> raw JSON -> DuckDB), credit tracking
+dbt_project/   dbt models (staging -> intermediate -> marts), tests, seed, macros
+dags/          Airflow DAG
+dashboard/     Streamlit app, mart export, committed Parquet snapshot (dashboard/data/)
+scripts/       Airflow start/stop/install, Phase 0 data-coverage check
+tests/         pytest: extractor, export, headless dashboard test
+data/          Local raw JSON, DuckDB warehouse, credit state (gitignored)
+```
+
+## What I learned
+
+- **Check the source before writing pipeline code.** Two of my first-choice airports had
+  almost no data. Finding that in a 3-day check saved building marts on empty data.
+- **Idempotency is what makes retries safe.** Atomic file writes and delete-and-insert loads
+  meant every failure in this project was fixed by re-running the day.
+- **Measure instead of guessing.** The schedule time came from watching when OpenSky's counts
+  stopped changing. The snapshot format came from comparing file sizes (2 MB vs 121 KB).
+- **"Low" isn't always "late."** A low count can be data that isn't published yet or a real
+  receiver outage. Comparing a re-download with the first download tells the two apart. Real
+  gaps should be flagged and shown, not hidden or retried forever.
+- **Dependency conflicts are an architecture decision.** Airflow and dbt couldn't share a venv,
+  so Airflow became a scheduler that calls dbt as a subprocess. This also keeps the two
+  loosely coupled.
+- **Know your storage engine's concurrency model.** DuckDB's single-writer lock shaped the
+  design: Airflow pools for the writing tasks, and a separate read-only snapshot for the dashboard.
+- **Laptops aren't servers.** Sleep killed running tasks, which is why retries must never
+  re-spend API credits on files that already passed.
+
+---
+
+Flight data: [OpenSky Network](https://opensky-network.org) · Airport data:
+[OurAirports](https://ourairports.com/data/) (public domain)
