@@ -5,7 +5,7 @@ for 7 major Indian airports. Built on free tools only: Python, DuckDB, dbt, Airf
 
 **▶ Live dashboard: [runwayiq.streamlit.app](https://runwayiq.streamlit.app/)**
 
-![RunwayIQ dashboard: daily movements per airport, 10–23 Dec 2026](docs/images/dashboard-daily-traffic.png)
+![RunwayIQ dashboard: daily movements per airport (screenshot of 10–23 Dec 2026)](docs/images/dashboard-daily-traffic.png)
 
 ## Architecture
 
@@ -25,13 +25,14 @@ flowchart LR
 
     API --> E
     OA --> W
-    X --> P["Parquet snapshot<br/>~121 KB, committed to git"]
+    X --> P["Parquet snapshot<br/>aggregates only, committed to git"]
     P -->|git push| S["Streamlit Community Cloud<br/>runwayiq.streamlit.app"]
 ```
 
 ## At a glance
 
-- **7 airports, 15 UTC days (9–23 Dec 2026), ~60,000 airport movements** in the current snapshot.
+- **7 airports, daily data from 9 Dec 2026, refreshed periodically.** As of 25 Dec 2026: 17 days,
+  ~67,000 airport movements. The dashboard header shows the exact range covered.
 - **Idempotent end to end:** atomic raw files and delete-and-insert loads, so any day can be
   re-run without creating duplicates.
 - **48 dbt data tests + 1 unit test.** These include a grain test on every mart and a
@@ -218,10 +219,12 @@ busiest routes, busiest hours, airline share, weekly trends and data coverage.
   phones (the sidebar starts collapsed there).
 
 **What gets published:** the `publish_dashboard` task exports only the aggregated marts:
-- Parquet files plus a `manifest.json` in `dashboard/data/`, about 121 KB in total
+- Parquet files plus a `manifest.json` in `dashboard/data/`: ~130 KB as of 25 Dec 2026. It grows
+  with days × airports, not with the number of flights
 - no raw or per-flight data
 
-Parquet was chosen over a DuckDB file because the same data takes 154 KB instead of 2 MB. Rows
+Parquet was chosen over a DuckDB file because, when measured on the first 15 days, the same data
+took 154 KB instead of 2 MB. Rows
 are written in a fixed order, so an unchanged re-export is byte-identical and creates no git
 diff. This snapshot is the only data committed to git: `.gitignore` excludes `data/` and every
 `*.duckdb` file.
@@ -248,11 +251,13 @@ so they are best read as trends.**
   usual traffic based on approximate public figures.
 - **Routes use only flights with both ends known**, which is about 70% of flights. The other
   end is usually missing because that airport has poor receiver coverage.
-- **Coverage varies by airport.** The share of flights with an unknown other end ranges from
-  ~16% (Kochi) to ~40% (Delhi).
-- **Receiver outages:** Ahmedabad returned ~50 flights/day on 9–12 Dec and ~100 on 23 Dec,
-  against a usual ~270. Re-downloading gave identical numbers, so the gap is in the source. These
-  days are kept but flagged, and they pull Ahmedabad's weekly averages down.
+- **Coverage varies by airport.** In the first days of data, the share of flights with an unknown
+  other end ranged from ~16% (Kochi) to ~40% (Delhi).
+- **Receiver outages:** some airport-days are far below normal because receivers went offline.
+  As of 25 Dec 2026, Ahmedabad had six: 9–12, 23 and 25 Dec, at roughly 20–45% of its usual
+  volume. Re-downloading gave identical numbers, so the gap is in the source. These days are kept
+  but flagged, and they pull Ahmedabad's weekly averages down. The dashboard's Data coverage
+  tab always lists the current flagged days.
 - **A few arrivals have no take-off time** because they were only heard on approach. They
   count as arrivals but don't appear in routes.
 - **Time zones:** daily numbers use UTC days (the unit OpenSky is queried in), which run
@@ -281,7 +286,8 @@ data/          Local raw JSON, DuckDB warehouse, credit state (gitignored)
 - **Idempotency is what makes retries safe.** Atomic file writes and delete-and-insert loads
   meant every failure in this project was fixed by re-running the day.
 - **Measure instead of guessing.** The schedule time came from watching when OpenSky's counts
-  stopped changing. The snapshot format came from comparing file sizes (2 MB vs 121 KB).
+  stopped changing. The snapshot format came from comparing file sizes (2 MB as DuckDB vs ~120 KB as sorted
+  Parquet, on the first 15 days).
 - **"Low" isn't always "late."** A low count can be data that isn't published yet or a real
   receiver outage. Comparing a re-download with the first download tells the two apart. Real
   gaps should be flagged and shown, not hidden or retried forever.
