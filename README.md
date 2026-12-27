@@ -62,7 +62,6 @@ flowchart LR
 - [Running the pipeline](#running-the-pipeline)
 - [Data coverage & limitations](#data-coverage--limitations)
 - [Project structure](#project-structure)
-- [What I learned](#what-i-learned)
 
 ## What it answers
 
@@ -278,26 +277,6 @@ scripts/       Airflow start/stop/install, Phase 0 data-coverage check
 tests/         pytest: extractor, export, headless dashboard test
 data/          Local raw JSON, DuckDB warehouse, credit state (gitignored)
 ```
-
-## What I learned
-
-- **Check the source before writing pipeline code.** Two of my first-choice airports had
-  almost no data. Finding that in a 3-day check saved building marts on empty data.
-- **Idempotency is what makes retries safe.** Atomic file writes and delete-and-insert loads
-  meant every failure in this project was fixed by re-running the day.
-- **Measure instead of guessing.** The schedule time came from watching when OpenSky's counts
-  stopped changing. The snapshot format came from comparing file sizes (2 MB as DuckDB vs ~120 KB as sorted
-  Parquet, on the first 15 days).
-- **"Low" isn't always "late."** A low count can be data that isn't published yet or a real
-  receiver outage. Comparing a re-download with the first download tells the two apart. Real
-  gaps should be flagged and shown, not hidden or retried forever.
-- **Dependency conflicts are an architecture decision.** Airflow and dbt couldn't share a venv,
-  so Airflow became a scheduler that calls dbt as a subprocess. This also keeps the two
-  loosely coupled.
-- **Know your storage engine's concurrency model.** DuckDB's single-writer lock shaped the
-  design: Airflow pools for the writing tasks, and a separate read-only snapshot for the dashboard.
-- **Laptops aren't servers.** Sleep killed running tasks, which is why retries must never
-  re-spend API credits on files that already passed.
 
 ---
 
